@@ -1,0 +1,25 @@
+# Large runtime binaries — fetched/built by ci/, never committed (see NOTICE.md)
+local-assets/
+opencode-android/app/src/main/assets/rootfs.tgz
+opencode-android/app/src/main/assets/rootfs.tar.gz
+opencode-android/app/src/main/jniLibs/arm64-v8a/libproot.so
+opencode-android/app/src/main/jniLibs/arm64-v8a/libproot_loader.so
+opencode-android/app/src/main/jniLibs/arm64-v8a/libtalloc*.so*
+
+# Gradle / Android build output
+.gradle/
+opencode-android/.gradle/
+opencode-android/build/
+opencode-android/app/build/
+opencode-android/local.properties
+opencode-android/.kotlin/
+*.iml
+.idea/
+
+# scratch
+*.tmp
+scratchpad/
+
+# local editor / assistant config
+.claude/
+.vscode/

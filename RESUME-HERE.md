@@ -1,0 +1,47 @@
+# RESUME HERE — OpenCode Android APK
+
+Handoff so work continues non-destructively. Full detail: `opencode-android/README.md`,
+`TASK-android-opencode-apk.md`, `INVESTIGATION.md`. Test-env specifics are in Claude memory
+(`opencode-apk-test-environment.md`).
+
+## Status (2026-07-10): WORKING end-to-end on a real phone
+A single-APK on-device OpenCode AI agent. Validated on Sony SO-02J (Android 8, ARMv8.0, 2016).
+The full loop works: onboarding wizard → foreground service → **proot + Alpine rootfs + official
+`opencode` (musl arm64) binary** → `opencode serve` on 127.0.0.1:4096 → native chat over HTTP →
+agent reads/edits real files on device storage. Live LLM turns confirmed via free OpenCode Zen
+model `big-pickle`.
+
+### Done & verified
+- Runtime (proot green-green-avk static + Alpine rootfs w/ opencode 1.17.17, git, libstdc++/libgcc).
+- Wizard (storage → folder → provider: Zen default + BYO key), Settings (change provider/model live).
+- Foreground service (`specialUse`), clean Stop→Start (kills lingering guest, waits for port free).
+- Chat: history load, session list/new/switch, markdown rendering, **content-aware wrapping tables
+  w/ horizontal scroll**, live model quick-pick, collapsible header, redesigned input.
+- **Per-session folders**: proot binds project root→`/projects`; folder picker starts a session
+  bound to a chosen subfolder (opencode fixes dir at session creation; `?directory` per-message is
+  ignored; `ensureDir()` creates a session's folder to avoid ENOENT crashes).
+- **Clickable `.md`** in replies → in-app viewer overlay.
+- **Auto-retry (4x) on startup** — ARMv8.0 intermittently SIGILLs Bun's JIT at startup.
+
+### Build & test (Windows)
+- JDK `~/.jdks/jdk-17.0.19+10`; Gradle 8.13 at `~/.gradle/wrapper/dists/gradle-8.13-bin/.../bin/gradle.bat`;
+  AGP 8.11.1, Kotlin 2.1.0, Compose BOM 2025.06.01 (1.8). SDK `C:\AndroidSDK`. ADB `C:\AndroidSDK\platform-tools\adb.exe`.
+- **VPN required on PC to build** (proxy fake-404s `dl.google.com`; Maven Central OK).
+- Build: `JAVA_HOME=... gradle.bat assembleDebug`. Install: `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+- Runtime binaries are git-ignored, kept in `opencode-apk/local-assets/`: `rootfs.tgz` (→ app/src/main/assets/),
+  `libproot.so`+`libproot_loader.so` (→ app/src/main/jniLibs/arm64-v8a/). Rebuild rootfs via `ci/build-rootfs.sh`.
+- Drive UI over ADB: screenshot each step (blind taps drift); chat text field accepts `input text`,
+  wizard/dialog fields don't. Read server: `run-as cat /proc/$(pidof opencode)/environ` for OPENCODE_SERVER_PASSWORD,
+  `adb forward tcp:14096 tcp:4096`, then GET /config/providers or /doc (Basic auth opencode:<pw>).
+
+### Remaining (none blocking)
+- SSE streaming of assistant output (chat is synchronous POST now).
+- Table frozen first column; rename session folder / bind arbitrary external folder (extra proot -b + restart).
+- API surface #5: abort-turn, permission prompts, agents/slash/@files, cost/token display.
+- Pre-release gate: targetSdk-35 W^X probe on Android 10+ (BrowserStack); 16 KB-page proot rebuild.
+
+### Key gotchas (don't rediscover)
+- opencode is a Bun-compiled glibc/musl ELF, NOT node; can't run on bionic → needs proot + rootfs.
+- W^X: only `libproot.so` execs from nativeLibraryDir; everything else runs via proot's loader.
+- AAPT auto-decompresses `.gz` assets → ship rootfs as `.tgz`.
+- Valid Zen free models come from /config/providers (`default.opencode = big-pickle`); `grok-code`/`DefaultZen` are invalid.

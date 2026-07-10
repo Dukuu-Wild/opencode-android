@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- The agent server runs on 127.0.0.1 over plain HTTP. Cleartext is allowed by
+         default on API<=27 but blocked by default on API 28+, so allow it explicitly
+         for loopback only. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
