@@ -45,3 +45,12 @@ model `big-pickle`.
 - W^X: only `libproot.so` execs from nativeLibraryDir; everything else runs via proot's loader.
 - AAPT auto-decompresses `.gz` assets → ship rootfs as `.tgz`.
 - Valid Zen free models come from /config/providers (`default.opencode = big-pickle`); `grok-code`/`DefaultZen` are invalid.
+
+## Published 2026-07-10
+- Repo (public, MIT): https://github.com/Dukuu-Wild/opencode-android  (branch `main`)
+- Git identity is LOCAL to this repo: Dukuu-Wild <dukuu-wild@yandex.ru>, remote uses SSH alias
+  `github-personal` (key id_ed25519_dukuu). **Push needs VPN OFF** (VPN resets GitHub SSH 22/443).
+- Beta release: tag `v0.1.0-beta` (pre-release), debug-signed APK (92 MB) attached via web UI.
+  Shareable copy at `local-assets/dist/opencode-android-v0.1.0-beta.apk` (git-ignored).
+- NEXT: gather friend feedback → bugfix/enhance iteration → set up release signing keystore →
+  F-Droid (add fdroid metadata + reproducible rootfs build).
