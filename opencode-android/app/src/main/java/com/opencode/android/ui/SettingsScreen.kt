@@ -1,5 +1,6 @@
 package com.opencode.android.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -83,11 +84,15 @@ fun SettingsScreen(
             AgentService.start(context, path)
         }
     }
-    fun switchLanguage(lang: String) {
-        if (onboarding.language == lang) return
-        onboarding.language = lang
-        RootfsInstaller(context).setLanguageInstruction(lang == "ru")
-        onLanguageChange(lang) // swaps LocalStrings app-wide immediately
+    // Observable copy so the radios reflect the choice immediately (onboarding.language is a
+    // plain prefs read, which wouldn't trigger recomposition on its own).
+    var lang by remember { mutableStateOf(onboarding.language) }
+    fun switchLanguage(next: String) {
+        if (lang == next) return
+        lang = next
+        onboarding.language = next
+        RootfsInstaller(context).setLanguageInstruction(next == "ru")
+        onLanguageChange(next) // swaps LocalStrings app-wide immediately
         restartAgent() // applies the answer-language instruction
     }
 
@@ -130,8 +135,8 @@ fun SettingsScreen(
 
         Text(s.languageTitle, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(4.dp))
-        RadioRowS("English", onboarding.language == "en") { switchLanguage("en") }
-        RadioRowS("Русский", onboarding.language == "ru") { switchLanguage("ru") }
+        RadioRowS("English", lang == "en") { switchLanguage("en") }
+        RadioRowS("Русский", lang == "ru") { switchLanguage("ru") }
         Text(s.languageNote, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(20.dp))
 
@@ -245,7 +250,7 @@ fun SettingsScreen(
 @Composable
 private fun RadioRowS(label: String, selected: Boolean, onSelect: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(vertical = 2.dp)) {
         RadioButton(selected = selected, onClick = onSelect)
         Spacer(Modifier.width(8.dp))
         Text(label, style = MaterialTheme.typography.bodyLarge)

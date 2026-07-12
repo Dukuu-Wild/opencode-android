@@ -118,8 +118,23 @@ All three features verified on the Sony over ADB (screenshots at each step):
 NOTE for release notes: the Zen catalog is auth-aware server-side but does NOT hide paid models
 from free keys — the 🆓/💲 badge is the user's guide; removed-model fallback keeps them unstuck.
 
-## Iteration 4 — RU localization + answer language + "+" panel trio (2026-07-12) — built, NOT device-tested
-(phone was unplugged; verify over ADB when back, then release with the Android-15 fix as v0.3.0)
+## Iteration 4 — RU localization + answer language + "+" panel trio (2026-07-12) — DEVICE-TESTED ✓
+Verified on the Sony over ADB: RU UI switches live + persists; agent answers RU to an EN question
+in a fresh session ("List three benefits of walking" → Russian; water-cycle → Russian); /commands
+lists+runs; effort chip correctly hidden for big-pickle (no variants); model caps lines render.
+Also added + verified this pass:
+- Rotation no longer erases a typed prompt (rememberSaveable + TextFieldValue.Saver).
+- Keyboard collapses on send (Android 8 ignored clearFocus/keyboardController — fixed by moving
+  focus to a 1.dp off-screen focusable + InputMethodManager.hideSoftInputFromWindow).
+- After a turn, the question pins to the top so the answer reads top-down (effect-driven scroll
+  keyed on busy→false, runs after final layout; scrolling from the network coroutine was unreliable).
+- Language radios update instantly (local Compose `lang` state, not the non-observable prefs read);
+  whole radio row is tappable. Brief visual lag only during the agent restart — acceptable per user.
+- RU-answer instruction is now UNCONDITIONAL when UI=ru ("always answer in Russian regardless of the
+  message/file language, unless asked otherwise"). NOTE: a pre-existing English-heavy session can
+  still continue in English (conversation context overrides the system instruction) — fresh sessions
+  answer RU reliably, which is the normal case for a RU user.
+(release with the Android-15 fix as v0.3.0)
 - **Localization (EN + ru-RU only)**: `ui/Strings.kt` — a `Strings` interface with `EnStrings`/`RuStrings`
   objects behind `LocalStrings` (staticCompositionLocalOf). NOT Android resources — instant switch,
   no activity recreation, fits "only two languages ever". MainActivity wraps NavHost in a

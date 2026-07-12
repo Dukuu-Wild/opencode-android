@@ -1,6 +1,7 @@
 package com.opencode.android.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -43,9 +45,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -135,6 +139,17 @@ fun ChatScreen(onBack: () -> Unit) {
         running?.let { OpencodeClient(it.port, it.password) }
     }
     val scope = rememberCoroutineScope()
+    val view = androidx.compose.ui.platform.LocalView.current
+    // Collapsing the IME on Android 8: the text field re-opens the keyboard as long as it holds
+    // focus, and clearFocus() doesn't release it here. Moving focus to a tiny non-text focusable
+    // ends the input session; the platform InputMethodManager hide then sticks.
+    val focusSink = remember { androidx.compose.ui.focus.FocusRequester() }
+    fun hideKeyboard() {
+        runCatching { focusSink.requestFocus() }
+        (context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+            as? android.view.inputmethod.InputMethodManager)
+            ?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
     val messages = remember { mutableStateListOf<ChatMsg>() }
     val sessionCache = remember {
         context.getSharedPreferences("sessions_cache", android.content.Context.MODE_PRIVATE)
@@ -145,7 +160,9 @@ fun ChatScreen(onBack: () -> Unit) {
     }
     // TextFieldValue (not String) so the cursor position survives the collapsed↔expanded
     // InputBar branch swap — a plain String resets the cursor to 0 on the first typed char.
-    var input by remember { mutableStateOf(TextFieldValue("")) }
+    // rememberSaveable so a typed-but-unsent prompt survives a rotation (config change recreates
+    // the activity); TextFieldValue has a built-in Saver.
+    var input by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     fun setInput(text: String) { input = TextFieldValue(text, TextRange(text.length)) }
     var sessionId by remember { mutableStateOf<String?>(null) }
     var sessionMenuOpen by remember { mutableStateOf(false) }
@@ -292,8 +309,22 @@ fun ChatScreen(onBack: () -> Unit) {
             else -> {}
         }
     }
+    // Auto-scroll to the newest message when content is added OUTSIDE an active turn (session
+    // load, warm-open queued bubble). During a turn we deliberately don't jump to the bottom —
+    // the question is pinned to the top so the answer reads top-down.
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+        if (messages.isNotEmpty() && !busy) listState.animateScrollToItem(messages.size - 1)
+    }
+    // When a turn finishes, pin its question to the top so the whole answer reads top-down. Done
+    // in an effect (not the network coroutine) so it runs after the final layout settles —
+    // scrolling mid-layout from the coroutine didn't land reliably.
+    var pinQuestionIdx by remember { mutableStateOf(-1) }
+    LaunchedEffect(busy, pinQuestionIdx) {
+        if (!busy && pinQuestionIdx >= 0) {
+            kotlinx.coroutines.delay(50)
+            runCatching { listState.animateScrollToItem(pinQuestionIdx) }
+            pinQuestionIdx = -1
+        }
     }
 
     fun setAgentMsg(i: Int, text: String) { if (i in messages.indices) messages[i] = ChatMsg("agent", text) }
@@ -317,6 +348,7 @@ fun ChatScreen(onBack: () -> Unit) {
         attachments.clear()
         val shown = if (sentFiles.isEmpty()) text
         else text + "\n\n" + sentFiles.joinToString("\n") { "📎 ${it.filename}" }
+        val questionIdx = messages.size
         messages.add(ChatMsg("you", shown))
         val agentIdx = messages.size
         messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
@@ -335,22 +367,24 @@ fun ChatScreen(onBack: () -> Unit) {
             }
             var lastText = ""
             var stable = 0
+            var pinned = false
             val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
             while (System.currentTimeMillis() < deadline) {
                 kotlinx.coroutines.delay(2000)
                 val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
                 if (turn.hasAssistant && turn.text.isNotEmpty()) {
                     setAgentMsg(agentIdx, turn.text)
+                    // Pin the question to the top ONCE the answer exists, so the reply reads
+                    // top-down (can't scroll there before there's content below it — request).
+                    if (!pinned) { pinned = true; runCatching { listState.animateScrollToItem(questionIdx) } }
                     stable = if (turn.text == lastText) stable + 1 else 0
                     lastText = turn.text
                 }
                 if (turn.done || (turn.hasAssistant && stable >= 4)) break
             }
             if (lastText.isBlank()) setAgentMsg(agentIdx, s.noReplyHint)
+            pinQuestionIdx = questionIdx // effect pins it once busy clears + layout settles
             busy = false
-            // The size-keyed autoscroll fired when the placeholder was added, but the streamed
-            // text grows the bubble past the fold — snap to the finished reply once.
-            runCatching { listState.animateScrollToItem(messages.size - 1) }
             // Request 7 fallback: opencode's own LLM auto-titling never fires on some providers
             // (free Zen), so placeholder-titled sessions get named after their first prompt.
             val title = sessions.firstOrNull { it.id == sid }?.title.orEmpty()
@@ -366,6 +400,7 @@ fun ChatScreen(onBack: () -> Unit) {
         if (busy || input.text.isBlank()) return
         val text = input.text
         setInput("")
+        hideKeyboard() // collapse the keyboard so the reply is fully visible (request)
         sendText(text)
     }
 
@@ -465,6 +500,7 @@ fun ChatScreen(onBack: () -> Unit) {
                     val cl = client
                     val sid = sessionId
                     if (cl != null && sid != null && !busy) {
+                        val questionIdx = messages.size
                         messages.add(ChatMsg("you", "/${cmd.name}"))
                         val agentIdx = messages.size
                         messages.add(ChatMsg("agent", "…"))
@@ -484,6 +520,7 @@ fun ChatScreen(onBack: () -> Unit) {
                                 }
                                 if (turn.done || (turn.hasAssistant && stable >= 4)) break
                             }
+                            pinQuestionIdx = questionIdx
                             busy = false
                             refreshSessions()
                         }
@@ -492,6 +529,11 @@ fun ChatScreen(onBack: () -> Unit) {
             )
         },
     ) { padding ->
+        // Off-screen focus target: send() moves focus here to end the text field's input session
+        // so the soft keyboard collapses.
+        androidx.compose.foundation.layout.Box(
+            Modifier.size(1.dp).focusRequester(focusSink).focusable(),
+        )
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),

@@ -110,9 +110,10 @@ class RootfsInstaller(private val context: Context) {
         if (russian) {
             md.parentFile?.mkdirs()
             md.writeText(
-                "Always reply in the same language the user's message is written in.\n" +
-                    "The user's interface language is Russian: unless the user writes in " +
-                    "another language or explicitly asks otherwise, answer in Russian (по-русски).\n",
+                "The user's interface language is Russian. Always write your responses in " +
+                    "Russian (по-русски), regardless of the language of the user's message or of " +
+                    "the files you read, unless the user explicitly asks you to use another " +
+                    "language. Keep code, file paths, commands, and identifiers unchanged.\n",
             )
             updateConfig {
                 it.put("instructions", org.json.JSONArray().put("/root/.config/opencode/language.md"))
