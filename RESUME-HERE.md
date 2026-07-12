@@ -55,8 +55,8 @@ model `big-pickle`.
 - NEXT: gather friend feedback → bugfix/enhance iteration → set up release signing keystore →
   F-Droid (add fdroid metadata + reproducible rootfs build).
 
-## Iteration 2 — usage-feedback fixes (2026-07-12) — built, NOT yet device-tested
-New APK: local-assets/dist/opencode-android-v0.2.0-beta.apk (~92 MB). Test on phone next.
+## Iteration 2 — usage-feedback fixes (2026-07-12) — DEVICE-TESTED ✓ (see 2.1 below)
+APK: local-assets/dist/opencode-android-v0.2.1-beta.apk (~92 MB) — installed on the Sony.
 Done (all compile-clean):
 - #1 Complex-research "timeout" fixed: chat now uses async start (POST prompt_async) + 2s polling of
   GET /session/:id/message (OpencodeClient.startTurn/latestTurn). No long-held request → no client
@@ -78,4 +78,21 @@ DEFERRED to next iteration:
 - #6.1 Register app as system .md opener (intent-filter) — needs a standalone viewer that works without
   the agent running; larger change.
 - #2.1 scroll-jump — likely reduced (input no longer stays expanded), but confirm on device.
-Verify on device tomorrow: streaming/long research completes; input UX; file open; discuss; session titles.
+
+## Iteration 2.1 — input bugfixes + on-device verification (2026-07-12)
+APK: local-assets/dist/opencode-android-v0.2.1-beta.apk. Verified over ADB on the Sony (screenshots each step).
+Fixed:
+- Cursor jump ("elloH") + keyboard closing after 1st char: the collapsed↔expanded InputBar used TWO
+  OutlinedTextField call sites, so the first typed char recreated the field (cursor→0, focus lost).
+  Now ONE call site (minLines/maxLines vary by state) + input state is TextFieldValue, not String.
+- Sentence auto-capitalization: KeyboardOptions(capitalization = Sentences) on the chat input.
+  Verified: shift auto-arms on empty field / after ".", releases after first letter.
+- Session auto-titles (#7 follow-up): opencode's own LLM auto-titling NEVER fires on free Zen models —
+  sessions stayed "New session - <timestamp>". Client fallback: after a turn, if title is still a
+  placeholder, PATCH /session/:id with the first line of the prompt (≤44 chars). Verified:
+  "Plan a weekend trip to Japan" appears in Sessions menu.
+- Post-stream scroll: reply grew below the fold (autoscroll only fired on message COUNT change);
+  now snaps to the finished reply when the turn completes.
+Verified on device: agent auto-start (#5, both warm+cold ~40s), async send→poll→reply (#1),
+input expand/collapse UX (#2), typed text integrity, session list/switch/new.
+NOT yet verified (needs longer manual use): long-research turn (>1 min), file open (#6), Discuss (#6.2).

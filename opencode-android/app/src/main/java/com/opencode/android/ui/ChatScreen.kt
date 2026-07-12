@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -49,8 +50,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -84,7 +88,10 @@ fun ChatScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val messages = remember { mutableStateListOf<ChatMsg>() }
     val sessions = remember { mutableStateListOf<OpencodeClient.Session>() }
-    var input by remember { mutableStateOf("") }
+    // TextFieldValue (not String) so the cursor position survives the collapsed↔expanded
+    // InputBar branch swap — a plain String resets the cursor to 0 on the first typed char.
+    var input by remember { mutableStateOf(TextFieldValue("")) }
+    fun setInput(text: String) { input = TextFieldValue(text, TextRange(text.length)) }
     var sessionId by remember { mutableStateOf<String?>(null) }
     var sessionMenuOpen by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Connecting…") }
@@ -189,10 +196,10 @@ fun ChatScreen(onBack: () -> Unit) {
     fun setAgentMsg(i: Int, text: String) { if (i in messages.indices) messages[i] = ChatMsg("agent", text) }
 
     fun send() {
-        val text = input.trim()
+        val text = input.text.trim()
         val sid = sessionId ?: return
         if (text.isBlank() || busy) return
-        input = ""
+        setInput("")
         messages.add(ChatMsg("you", text))
         val agentIdx = messages.size
         messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
@@ -203,7 +210,7 @@ fun ChatScreen(onBack: () -> Unit) {
             val started = runCatching { client.startTurn(sid, text, running.providerId, model, currentDir) }
             if (started.isFailure) {
                 setAgentMsg(agentIdx, "⚠️ ${started.exceptionOrNull()?.message}")
-                if (input.isBlank()) input = text // restore prompt to resend/edit (request 3)
+                if (input.text.isBlank()) setInput(text) // restore prompt to resend/edit (request 3)
                 busy = false
                 return@launch
             }
@@ -222,7 +229,18 @@ fun ChatScreen(onBack: () -> Unit) {
             }
             if (lastText.isBlank()) setAgentMsg(agentIdx, "(no reply — the turn may have failed; tap your message to resend)")
             busy = false
-            refreshSessions() // pick up opencode's auto-generated topic title (request 7)
+            // The size-keyed autoscroll fired when the placeholder was added, but the streamed
+            // text grows the bubble past the fold — snap to the finished reply once.
+            runCatching { listState.animateScrollToItem(messages.size - 1) }
+            // Request 7 fallback: opencode's own LLM auto-titling never fires on some providers
+            // (free Zen), so placeholder-titled sessions get named after their first prompt.
+            val title = sessions.firstOrNull { it.id == sid }?.title.orEmpty()
+            if (title.isBlank() || title.startsWith("New session") || title == "(untitled)") {
+                val derived = text.lineSequence().first().trim()
+                    .let { if (it.length > 44) it.take(44).trimEnd() + "…" else it }
+                if (derived.isNotBlank()) runCatching { client.renameSession(sid, derived) }
+            }
+            refreshSessions() // pick up the new/auto-generated topic title (request 7)
         }
     }
 
@@ -256,7 +274,7 @@ fun ChatScreen(onBack: () -> Unit) {
             InputBar(
                 input = input,
                 onInput = { input = it },
-                sendEnabled = sessionId != null && !busy && input.isNotBlank(),
+                sendEnabled = sessionId != null && !busy && input.text.isNotBlank(),
                 onSend = { send() },
                 panelOpen = panelOpen,
                 onTogglePanel = { panelOpen = !panelOpen },
@@ -286,7 +304,7 @@ fun ChatScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(messages) { m ->
-                MessageBubble(m, onOpenMd = { openMd(it) }, onUserTap = { input = it })
+                MessageBubble(m, onOpenMd = { openMd(it) }, onUserTap = { setInput(it) })
             }
             if (busy) item {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -319,7 +337,7 @@ fun ChatScreen(onBack: () -> Unit) {
                         // Discuss → fresh session pre-loaded to talk about this file (request 6.2)
                         TextButton(onClick = {
                             val n = name; viewer = null; newSession()
-                            input = "Read the file `$n` and let's discuss it: "
+                            setInput("Read the file `$n` and let's discuss it: ")
                         }) { Text("Discuss ▸") }
                     }
                 }
@@ -330,8 +348,8 @@ fun ChatScreen(onBack: () -> Unit) {
 
 @Composable
 private fun InputBar(
-    input: String,
-    onInput: (String) -> Unit,
+    input: TextFieldValue,
+    onInput: (TextFieldValue) -> Unit,
     sendEnabled: Boolean,
     onSend: () -> Unit,
     panelOpen: Boolean,
@@ -346,7 +364,9 @@ private fun InputBar(
     // Expand only when there is text to type — an empty field stays 1 line so it doesn't eat the
     // reading area even when focused (request 2). When expanded, + and Send sit above a full-width
     // field; when collapsed, + sits inline before the field and there is no Send button.
-    val expanded = input.isNotBlank()
+    val expanded = input.text.isNotBlank()
+    // System keyboards don't auto-capitalize unless the field asks for it (request: sentence caps).
+    val keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
             if (panelOpen) {
@@ -364,25 +384,23 @@ private fun InputBar(
                     Spacer(Modifier.weight(1f))
                     FilledIconButton(onClick = onSend, enabled = sendEnabled) { Text("↑") }
                 }
+            }
+            // ONE OutlinedTextField call site for both states: swapping between two TextField
+            // composables on the first typed char recreates the field, losing focus (keyboard
+            // closes) and cursor (typed text lands at position 0 → "elloH").
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                if (!expanded) {
+                    TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                }
                 OutlinedTextField(
                     value = input,
                     onValueChange = onInput,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.weight(1f),
                     placeholder = { Text("Ask anything…") },
-                    minLines = 3,
-                    maxLines = 8,
+                    keyboardOptions = keyboardOptions,
+                    minLines = if (expanded) 3 else 1,
+                    maxLines = if (expanded) 8 else 1,
                 )
-            } else {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = onInput,
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text("Ask anything…") },
-                        maxLines = 1,
-                    )
-                }
             }
         }
     }

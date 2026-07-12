@@ -123,6 +123,23 @@ class OpencodeClient(
             o.optString("directory").ifBlank { directory })
     }
 
+    /**
+     * Sets a session's title. Fallback for setups where opencode's own LLM auto-titling never
+     * runs (e.g. free Zen models don't serve the internal title-generation call), so sessions
+     * would otherwise stay "New session - <timestamp>" forever.
+     */
+    suspend fun renameSession(sessionId: String, title: String): Unit = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("title", title).toString()
+        val req = Request.Builder()
+            .url("$base/session/$sessionId")
+            .header("Authorization", auth)
+            .patch(body.toRequestBody(json))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            check(resp.isSuccessful) { "PATCH /session/$sessionId -> HTTP ${resp.code}" }
+        }
+    }
+
     private fun dirQuery(directory: String?): String =
         if (directory.isNullOrBlank()) "" else "?directory=" + java.net.URLEncoder.encode(directory, "UTF-8")
 
