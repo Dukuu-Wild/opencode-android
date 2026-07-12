@@ -280,7 +280,8 @@ fun ChatScreen(onBack: () -> Unit) {
     // Read a referenced .md and show it in the overlay viewer. The agent may reference it as a
     // guest path (/projects/… or /project/…), relative to the session folder, or a bare name —
     // map all of those back to real host storage (request 6).
-    fun openMd(ref: String) {
+    fun openMd(encodedRef: String) {
+        val ref = decodeMdPath(encodedRef) // linkifyMd %-encodes spaces; raw paths decode unchanged
         scope.launch {
             val root = java.io.File(workdir)
             val sessionBase = java.io.File(workdir + currentDir.removePrefix("/projects"))
@@ -796,10 +797,23 @@ private fun compactMarkdownTypography() = markdownTypography(
     inlineCode = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
 )
 
-private val MD_REF = Regex("`?(/?[\\w.\\-/А-Яа-яЁё]+\\.md)`?")
+// Group 1: a backticked path — may contain spaces (`/projects/hello world.md`). Group 2: a bare
+// path — no spaces (space boundaries are ambiguous outside backticks, so we don't guess).
+private val MD_REF = Regex("`([^`\\n]*?\\.md)`|(/?[\\w.\\-/А-Яа-яЁё]+\\.md)")
+
+// A space in a markdown link destination `](…)` ends the URL, so the path must be encoded there
+// and decoded back in openMd. Encode % first / decode % last to avoid clobbering real %/( ) chars.
+private fun encodeMdPath(p: String) =
+    p.replace("%", "%25").replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+fun decodeMdPath(p: String) =
+    p.replace("%29", ")").replace("%28", "(").replace("%20", " ").replace("%25", "%")
+
 /** Turn bare/backticked *.md filenames into tappable links (custom openmd: scheme). */
 private fun linkifyMd(text: String) =
-    MD_REF.replace(text) { m -> "[${m.groupValues[1]}](openmd:${m.groupValues[1]})" }
+    MD_REF.replace(text) { m ->
+        val path = m.groupValues[1].ifEmpty { m.groupValues[2] }
+        "[$path](openmd:${encodeMdPath(path)})"
+    }
 
 @Composable
 private fun AgentContent(text: String, onOpenMd: (String) -> Unit, modifier: Modifier = Modifier) {
@@ -882,7 +896,8 @@ private fun ScrollableTable(rows: List<List<String>>, onOpenMd: (String) -> Unit
             Row(verticalAlignment = Alignment.Top) {
                 for (c in 0 until cols) {
                     val cell = row.getOrElse(c) { "" }.replace("**", "").replace("`", "").trim()
-                    val isMd = cell.endsWith(".md") && !cell.contains(' ')
+                    // Cell text is passed straight to openMd (not via markdown), so spaces are fine.
+                    val isMd = cell.endsWith(".md")
                     Text(
                         text = cell,
                         modifier = Modifier
