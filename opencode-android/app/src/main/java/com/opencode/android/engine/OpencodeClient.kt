@@ -153,18 +153,22 @@ class OpencodeClient(
             val models = p.optJSONObject("models") ?: break
             for (key in models.keys()) {
                 val m = models.optJSONObject(key) ?: continue
-                val mod = m.optJSONObject("modalities")
-                fun modality(name: String): List<String> =
-                    mod?.optJSONArray(name)?.let { a -> (0 until a.length()).map { a.optString(it) } }
-                        ?: emptyList()
+                // Fields live under "capabilities"; modalities are boolean maps
+                // ({"image":true,...}), and the key is "toolcall" — verified against the live
+                // /config/providers response of opencode 1.17.17.
+                val caps = m.optJSONObject("capabilities")
+                fun modality(direction: String): List<String> {
+                    val o = caps?.optJSONObject(direction) ?: return emptyList()
+                    return o.keys().asSequence().filter { o.optBoolean(it) }.toList()
+                }
                 list.add(ModelInfo(
                     id = key,
                     name = m.optString("name", key),
                     contextTokens = m.optJSONObject("limit")?.optLong("context", 0L) ?: 0L,
                     inputModalities = modality("input"),
                     outputModalities = modality("output"),
-                    toolCall = m.optBoolean("tool_call", false),
-                    reasoning = m.optBoolean("reasoning", false),
+                    toolCall = caps?.optBoolean("toolcall") == true,
+                    reasoning = caps?.optBoolean("reasoning") == true,
                     costInput = m.optJSONObject("cost")?.optDouble("input", 0.0) ?: 0.0,
                     costOutput = m.optJSONObject("cost")?.optDouble("output", 0.0) ?: 0.0,
                 ))
@@ -172,7 +176,11 @@ class OpencodeClient(
             break
         }
         val default = root.optJSONObject("default")?.optString(providerId)?.ifBlank { null }
-        ProviderModels(list.sortedBy { it.id }, default)
+        // Free models first (the practical choice for Zen free keys), then alphabetical.
+        val sorted = list.sortedWith(
+            compareBy({ it.costInput != 0.0 || it.costOutput != 0.0 }, { it.id }),
+        )
+        ProviderModels(sorted, default)
     }
 
     suspend fun createSession(title: String?, directory: String? = null): Session = withContext(Dispatchers.IO) {
