@@ -81,6 +81,17 @@ private fun saveSessionCache(prefs: android.content.SharedPreferences, list: Lis
     prefs.edit().putString("sessions", arr.toString()).apply()
 }
 
+// Minimal extension→MIME map so image/PDF attachments are typed correctly for the model;
+// everything else is treated as text (the common case for a coding agent).
+private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "png" -> "image/png"
+    "jpg", "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "pdf" -> "application/pdf"
+    else -> "text/plain"
+}
+
 private fun loadSessionCache(prefs: android.content.SharedPreferences): List<OpencodeClient.Session> =
     runCatching {
         val arr = JSONArray(prefs.getString("sessions", "[]"))
@@ -99,6 +110,7 @@ fun ChatScreen(onBack: () -> Unit) {
     val agentState by AgentService.stateFlow.collectAsState()
     val running = agentState as? AgentService.AgentState.Running
     val context = LocalContext.current
+    val s = LocalStrings.current
     val onboarding = remember { OnboardingState(context) }
 
     // Warm-open: the chat is fully usable while the agent boots — sessions come from a local
@@ -106,9 +118,9 @@ fun ChatScreen(onBack: () -> Unit) {
     // has nothing to show.
     if (onboarding.projectPath == null) {
         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-            Text("Complete the setup wizard first.")
+            Text(s.completeWizardFirst)
             Spacer(Modifier.height(8.dp))
-            TextButton(onClick = onBack) { Text("← Back") }
+            TextButton(onClick = onBack) { Text(s.back) }
         }
         return
     }
@@ -137,7 +149,7 @@ fun ChatScreen(onBack: () -> Unit) {
     fun setInput(text: String) { input = TextFieldValue(text, TextRange(text.length)) }
     var sessionId by remember { mutableStateOf<String?>(null) }
     var sessionMenuOpen by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Connecting…") }
+    var status by remember { mutableStateOf(s.statusConnecting) }
     var busy by remember { mutableStateOf(false) }
     // Warm-open queue: a prompt sent (and/or "new session" tapped) while the agent is still
     // booting is held here and replayed by the connect effect once the server answers.
@@ -153,6 +165,14 @@ fun ChatScreen(onBack: () -> Unit) {
     var model by remember(running?.model) { mutableStateOf(running?.model ?: onboarding.model) }
     var modelOptions by remember { mutableStateOf<List<OpencodeClient.ModelInfo>>(emptyList()) }
     var folderOptions by remember { mutableStateOf<List<String>>(emptyList()) }
+    // "+" panel state: reasoning/effort variant (null = model default), files attached to the
+    // next message, the slash-command list, and the file-picker dialog toggle.
+    var variant by remember { mutableStateOf<String?>(null) }
+    val attachments = remember { mutableStateListOf<OpencodeClient.Attachment>() }
+    var commands by remember { mutableStateOf<List<OpencodeClient.Command>>(emptyList()) }
+    var showFilePicker by remember { mutableStateOf(false) }
+    // Variants available for the currently selected model (drives the effort chip visibility).
+    val modelVariants = modelOptions.firstOrNull { it.id == model }?.variants ?: emptyList()
     // Refresh the subfolder list whenever the panel opens (picks up agent-created folders).
     LaunchedEffect(panelOpen) {
         if (panelOpen) folderOptions = runCatching {
@@ -218,10 +238,27 @@ fun ChatScreen(onBack: () -> Unit) {
             modelOptions = pm.models
             if (pm.models.isNotEmpty() && pm.models.none { it.id == model }) {
                 val fallback = pm.default ?: pm.models.first().id
-                status = "Model '$model' no longer offered — switched to $fallback"
+                status = s.modelGone(model, fallback)
                 model = fallback
             }
+            // Selected model may lack the previously-chosen variant — drop it if so.
+            val vs = pm.models.firstOrNull { it.id == model }?.variants ?: emptyList()
+            if (variant != null && variant !in vs) variant = null
         }
+    }
+    fun refreshCommands() {
+        val cl = client ?: return
+        scope.launch { commands = runCatching { cl.listCommands() }.getOrDefault(emptyList()) }
+    }
+    // Map a picked host file to a guest attachment: the project root is bound at /projects, so a
+    // file under workdir becomes /projects/<relative>; files outside the root can't be reached by
+    // the guest and are rejected.
+    fun attachHostFile(f: java.io.File): Boolean {
+        val rel = f.absolutePath.removePrefix(java.io.File(workdir).absolutePath).trimStart('/')
+        if (rel.isBlank() || rel == f.absolutePath) return false
+        if (attachments.any { it.filename == rel }) return true
+        attachments.add(OpencodeClient.Attachment("/projects/$rel", rel, guessMime(f.name)))
+        return true
     }
     // Read a referenced .md and show it in the overlay viewer. The agent may reference it as a
     // guest path (/projects/… or /project/…), relative to the session folder, or a bare name —
@@ -238,7 +275,7 @@ fun ChatScreen(onBack: () -> Unit) {
             }
             val file = candidates.firstOrNull { it.isFile }
             val content = file?.let { runCatching { it.readText() }.getOrNull() }
-                ?: "*Could not open `$ref`.*\n\nLooked in: ${candidates.joinToString("\n") { "- `${it.path}`" }}"
+                ?: s.couldNotOpen(ref, candidates.joinToString("\n") { "- `${it.path}`" })
             viewer = (file?.name ?: ref) to content
         }
     }
@@ -247,9 +284,9 @@ fun ChatScreen(onBack: () -> Unit) {
     LaunchedEffect(agentState) {
         when (agentState) {
             is AgentService.AgentState.Starting, is AgentService.AgentState.Stopped ->
-                status = "Starting agent…"
+                status = s.statusStarting
             is AgentService.AgentState.Failed -> {
-                status = "Agent failed — Retry on the main screen"
+                status = s.statusFailedShort
                 pending?.let { setInput(it); pending = null } // give the queued prompt back
             }
             else -> {}
@@ -269,19 +306,27 @@ fun ChatScreen(onBack: () -> Unit) {
             // Agent still booting: show the bubble now, replay from the connect effect when up.
             messages.add(ChatMsg("you", text))
             pending = text
-            status = "Starting agent — your message is queued"
+            status = s.statusQueued
             return
         }
         val sid = sessionId ?: return
         val providerId = running?.providerId.orEmpty()
-        messages.add(ChatMsg("you", text))
+        // Snapshot per-message extras, then clear so they don't leak into the next turn.
+        val sentFiles = attachments.toList()
+        val sentVariant = variant
+        attachments.clear()
+        val shown = if (sentFiles.isEmpty()) text
+        else text + "\n\n" + sentFiles.joinToString("\n") { "📎 ${it.filename}" }
+        messages.add(ChatMsg("you", shown))
         val agentIdx = messages.size
         messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
         busy = true
         scope.launch {
             // Async start → poll for progress. No long-held request, so complex/subagent research
             // can't hit a client timeout (request 1), and partial output streams in (request 1/stream).
-            val started = runCatching { cl.startTurn(sid, text, providerId, model, currentDir) }
+            val started = runCatching {
+                cl.startTurn(sid, text, providerId, model, currentDir, sentVariant, sentFiles)
+            }
             if (started.isFailure) {
                 setAgentMsg(agentIdx, "⚠️ ${started.exceptionOrNull()?.message}")
                 if (input.text.isBlank()) setInput(text) // restore prompt to resend/edit (request 3)
@@ -301,7 +346,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 }
                 if (turn.done || (turn.hasAssistant && stable >= 4)) break
             }
-            if (lastText.isBlank()) setAgentMsg(agentIdx, "(no reply — the turn may have failed; tap your message to resend)")
+            if (lastText.isBlank()) setAgentMsg(agentIdx, s.noReplyHint)
             busy = false
             // The size-keyed autoscroll fired when the placeholder was added, but the streamed
             // text grows the bubble past the fold — snap to the finished reply once.
@@ -332,24 +377,25 @@ fun ChatScreen(onBack: () -> Unit) {
             val list = cl.listSessions()
             sessions.clear(); sessions.addAll(list)
             saveSessionCache(sessionCache, list)
-            val s = when {
+            val sess = when {
                 pendingNew -> cl.createSession(null, "/projects").also { sessions.add(0, it) }
                 else -> sessionId?.let { id -> list.firstOrNull { it.id == id } }
                     ?: list.firstOrNull()
                     ?: cl.createSession(null).also { sessions.add(it) }
             }
             pendingNew = false
-            sessionId = s.id
-            currentDir = ensureDir(s.directory)
+            sessionId = sess.id
+            currentDir = ensureDir(sess.directory)
             messages.clear()
-            cl.getMessages(s.id).forEach { m ->
+            cl.getMessages(sess.id).forEach { m ->
                 messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
             }
             refreshModels() // capability-annotated catalog + removed-model fallback
+            refreshCommands() // slash-command list for the + panel
             pending?.let { queued -> pending = null; sendText(queued) }
-            "Ready"
+            s.statusReady
         } catch (t: Throwable) {
-            "Connect failed: ${t.message}"
+            s.connectFailed(t.message)
         }
     }
 
@@ -358,20 +404,20 @@ fun ChatScreen(onBack: () -> Unit) {
         topBar = {
             // Collapses on scroll down, reappears on scroll up (browser-like) — request 2.4.
             TopAppBar(
-                title = { Text("Chat — $status", style = MaterialTheme.typography.titleMedium) },
+                title = { Text("${s.chatPrefix} — $status", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = { TextButton(onClick = onBack) { Text("←") } },
                 actions = {
-                    TextButton(onClick = { sessionMenuOpen = true; refreshSessions() }) { Text("Sessions ▾") }
+                    TextButton(onClick = { sessionMenuOpen = true; refreshSessions() }) { Text(s.sessionsMenu) }
                     DropdownMenu(expanded = sessionMenuOpen, onDismissRequest = { sessionMenuOpen = false }) {
                         DropdownMenuItem(
-                            text = { Text("＋ New session") },
+                            text = { Text(s.newSession) },
                             onClick = { newSession() },
                         )
-                        sessions.forEach { s ->
-                            val current = s.id == sessionId
+                        sessions.forEach { sess ->
+                            val current = sess.id == sessionId
                             DropdownMenuItem(
-                                text = { Text((if (current) "• " else "") + s.title.ifBlank { "(untitled)" }) },
-                                onClick = { openSession(s) },
+                                text = { Text((if (current) "• " else "") + sess.title.ifBlank { s.untitled }) },
+                                onClick = { openSession(sess) },
                             )
                         }
                     }
@@ -407,6 +453,42 @@ fun ChatScreen(onBack: () -> Unit) {
                         }
                     }
                 },
+                variant = variant,
+                variantOptions = modelVariants,
+                onVariantChange = { variant = it },
+                attachments = attachments,
+                onAttachClick = { showFilePicker = true },
+                onRemoveAttachment = { attachments.remove(it) },
+                commands = commands,
+                onRunCommand = { cmd ->
+                    panelOpen = false
+                    val cl = client
+                    val sid = sessionId
+                    if (cl != null && sid != null && !busy) {
+                        messages.add(ChatMsg("you", "/${cmd.name}"))
+                        val agentIdx = messages.size
+                        messages.add(ChatMsg("agent", "…"))
+                        busy = true
+                        scope.launch {
+                            runCatching { cl.runCommand(sid, cmd.name, "", currentDir) }
+                                .onFailure { setAgentMsg(agentIdx, "⚠️ ${it.message}") }
+                            var last = ""; var stable = 0
+                            val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
+                            while (System.currentTimeMillis() < deadline) {
+                                kotlinx.coroutines.delay(2000)
+                                val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
+                                if (turn.hasAssistant && turn.text.isNotEmpty()) {
+                                    setAgentMsg(agentIdx, turn.text)
+                                    stable = if (turn.text == last) stable + 1 else 0
+                                    last = turn.text
+                                }
+                                if (turn.done || (turn.hasAssistant && stable >= 4)) break
+                            }
+                            busy = false
+                            refreshSessions()
+                        }
+                    }
+                },
             )
         },
     ) { padding ->
@@ -423,10 +505,20 @@ fun ChatScreen(onBack: () -> Unit) {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.width(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Agent is working…", style = MaterialTheme.typography.bodySmall)
+                    Text(s.agentWorking, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
+    }
+
+    // Attach-file picker (project root only — the guest can only read files under the bind).
+    if (showFilePicker) {
+        FolderBrowserDialog(
+            start = workdir,
+            startLimit = workdir,
+            onDismiss = { showFilePicker = false },
+            onPickFile = { f -> attachHostFile(f); showFilePicker = false },
+        )
     }
 
     // In-app .md file viewer (overlay) — renders the referenced file with the same pipeline.
@@ -445,13 +537,13 @@ fun ChatScreen(onBack: () -> Unit) {
                     }
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { viewer = null }) { Text("✕ Close") }
+                        TextButton(onClick = { viewer = null }) { Text(s.closeViewer) }
                         Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1)
                         // Discuss → fresh session pre-loaded to talk about this file (request 6.2)
                         TextButton(onClick = {
                             val n = name; viewer = null; newSession()
-                            setInput("Read the file `$n` and let's discuss it: ")
-                        }) { Text("Discuss ▸") }
+                            setInput(s.discussPrompt(n))
+                        }) { Text(s.discuss) }
                     }
                 }
             }
@@ -474,7 +566,16 @@ private fun InputBar(
     folder: String,
     folderOptions: List<String>,
     onFolderChange: (String) -> Unit,
+    variant: String?,
+    variantOptions: List<String>,
+    onVariantChange: (String?) -> Unit,
+    attachments: List<OpencodeClient.Attachment>,
+    onAttachClick: () -> Unit,
+    onRemoveAttachment: (OpencodeClient.Attachment) -> Unit,
+    commands: List<OpencodeClient.Command>,
+    onRunCommand: (OpencodeClient.Command) -> Unit,
 ) {
+    val s = LocalStrings.current
     // Expand only when there is text to type — an empty field stays 1 line so it doesn't eat the
     // reading area even when focused (request 2). When expanded, + and Send sit above a full-width
     // field; when collapsed, + sits inline before the field and there is no Send button.
@@ -486,11 +587,27 @@ private fun InputBar(
             if (panelOpen) {
                 FolderChip(folder, folderOptions, onFolderChange)
                 ModelChip(model, modelOptions, onModelChange, onModelMenuOpen)
-                Text(
-                    "effort · +file · /commands — coming next",
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-                )
+                // Effort/reasoning variant — only for models that expose variants.
+                if (variantOptions.isNotEmpty()) {
+                    VariantChip(variant, variantOptions, onVariantChange)
+                }
+                // Attach a file (from the project folder) — inserted as a file part on send.
+                TextButton(onClick = onAttachClick) { Text(s.attachFile) }
+                // Slash commands from the server.
+                if (commands.isNotEmpty()) CommandChip(commands, onRunCommand)
+            }
+            // Attachment chips (also visible when the panel is collapsed, so the user sees what
+            // will be sent).
+            if (attachments.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    attachments.forEach { a ->
+                        TextButton(onClick = { onRemoveAttachment(a) }) { Text("📎 ${a.filename}  ✕") }
+                    }
+                }
             }
             if (expanded) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -510,7 +627,7 @@ private fun InputBar(
                     value = input,
                     onValueChange = onInput,
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Ask anything…") },
+                    placeholder = { Text(s.askAnything) },
                     keyboardOptions = keyboardOptions,
                     minLines = if (expanded) 3 else 1,
                     maxLines = if (expanded) 8 else 1,
@@ -522,15 +639,59 @@ private fun InputBar(
 
 @Composable
 private fun FolderChip(folder: String, options: List<String>, onChange: (String) -> Unit) {
+    val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
-        Text("📁 Folder:", style = MaterialTheme.typography.labelMedium)
+        Text(s.folderChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
         TextButton(onClick = { open = true }) { Text("$folder ▾") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(text = { Text("(root — all files)") }, onClick = { onChange(""); open = false })
+            DropdownMenuItem(text = { Text(s.rootAllFiles) }, onClick = { onChange(""); open = false })
             options.forEach { name ->
                 DropdownMenuItem(text = { Text(name) }, onClick = { onChange(name); open = false })
+            }
+        }
+    }
+}
+
+/** Reasoning/effort variant picker, shown only for models that expose variants. */
+@Composable
+private fun VariantChip(variant: String?, options: List<String>, onChange: (String?) -> Unit) {
+    val s = LocalStrings.current
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+        Text(s.effortChipLabel, style = MaterialTheme.typography.labelMedium)
+        Spacer(Modifier.width(6.dp))
+        TextButton(onClick = { open = true }) { Text((variant ?: s.defaultModel) + " ▾") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text(s.defaultModel) }, onClick = { onChange(null); open = false })
+            options.forEach { v ->
+                DropdownMenuItem(text = { Text(v) }, onClick = { onChange(v); open = false })
+            }
+        }
+    }
+}
+
+/** Slash-command launcher. Tapping a command runs it immediately in the current session. */
+@Composable
+private fun CommandChip(commands: List<OpencodeClient.Command>, onRun: (OpencodeClient.Command) -> Unit) {
+    val s = LocalStrings.current
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+        TextButton(onClick = { open = true }) { Text(s.commandsLabel) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            commands.forEach { c ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text("/${c.name}")
+                            if (c.description.isNotBlank()) {
+                                Text(c.description, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    },
+                    onClick = { open = false; onRun(c) },
+                )
             }
         }
     }
@@ -544,15 +705,16 @@ private fun ModelChip(
     onChange: (String) -> Unit,
     onOpen: () -> Unit,
 ) {
+    val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
-        Text("Model:", style = MaterialTheme.typography.labelMedium)
+        Text(s.modelChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
         TextButton(onClick = {
             onOpen() // re-query the live catalog — providers rotate their model lists
             if (options.isNotEmpty()) open = true
         }) {
-            Text(model.ifBlank { "(default)" } + if (options.isNotEmpty()) " ▾" else "")
+            Text(model.ifBlank { s.defaultModel } + if (options.isNotEmpty()) " ▾" else "")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { m ->

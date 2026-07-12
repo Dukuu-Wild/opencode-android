@@ -48,8 +48,13 @@ import com.opencode.android.service.AgentService
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
+fun SettingsScreen(
+    onboarding: OnboardingState,
+    onBack: () -> Unit,
+    onLanguageChange: (String) -> Unit = {},
+) {
     val context = LocalContext.current
+    val s = LocalStrings.current
     var useZen by remember { mutableStateOf(onboarding.providerId == Providers.ZEN_ID) }
     var byo by remember {
         mutableStateOf(Providers.byo.firstOrNull { it.id == onboarding.providerId } ?: Providers.byo.first())
@@ -63,6 +68,28 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
     var showFolderBrowser by remember { mutableStateOf(false) }
     var folderMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    // Restart so the guest picks up config changes (bind folder / language instruction are
+    // read at opencode startup). Waits for a real Stopped, else the new start no-ops.
+    fun restartAgent() {
+        val path = onboarding.projectPath ?: return
+        scope.launch {
+            AgentService.stop(context)
+            withTimeoutOrNull(10_000) {
+                AgentService.stateFlow.first {
+                    it is AgentService.AgentState.Stopped || it is AgentService.AgentState.Failed
+                }
+            }
+            AgentService.start(context, path)
+        }
+    }
+    fun switchLanguage(lang: String) {
+        if (onboarding.language == lang) return
+        onboarding.language = lang
+        RootfsInstaller(context).setLanguageInstruction(lang == "ru")
+        onLanguageChange(lang) // swaps LocalStrings app-wide immediately
+        restartAgent() // applies the answer-language instruction
+    }
 
     // Live model catalog from the running server (empty if agent stopped).
     val running = AgentService.stateFlow.collectAsState().value as? AgentService.AgentState.Running
@@ -84,21 +111,10 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
             onPick = { path ->
                 showFolderBrowser = false
                 onboarding.projectPath = path
-                folderMsg = "Restarting agent in $path…"
-                // The bind is fixed at proot launch, so a folder change needs a full
-                // stop → start. Wait for the service to actually reach Stopped, else the
-                // new start sees the old runtime still alive and keeps the old bind.
-                scope.launch {
-                    AgentService.stop(context)
-                    withTimeoutOrNull(10_000) {
-                        AgentService.stateFlow.first {
-                            it is AgentService.AgentState.Stopped || it is AgentService.AgentState.Failed
-                        }
-                    }
-                    AgentService.start(context, path)
-                    folderMsg = "Agent restarting in $path (existing sessions keep pointing " +
-                        "at the old folder's files)"
-                }
+                folderMsg = s.restartingIn(path)
+                // The bind is fixed at proot launch, so a folder change needs a full stop → start.
+                restartAgent()
+                folderMsg = s.restartedNote(path)
             },
         )
     }
@@ -107,17 +123,24 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
         Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("← Back") }
-            Text("Settings", style = MaterialTheme.typography.headlineSmall)
+            TextButton(onClick = onBack) { Text(s.back) }
+            Text(s.settingsTitle, style = MaterialTheme.typography.headlineSmall)
         }
         Spacer(Modifier.height(16.dp))
 
-        Text("Project folder", style = MaterialTheme.typography.titleMedium)
+        Text(s.languageTitle, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(4.dp))
-        Text(onboarding.projectPath ?: "(not set)", style = MaterialTheme.typography.bodySmall)
+        RadioRowS("English", onboarding.language == "en") { switchLanguage("en") }
+        RadioRowS("Русский", onboarding.language == "ru") { switchLanguage("ru") }
+        Text(s.languageNote, style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(20.dp))
+
+        Text(s.projectFolder, style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(4.dp))
+        Text(onboarding.projectPath ?: s.notSet, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(4.dp))
         Button(onClick = { showFolderBrowser = true }, modifier = Modifier.fillMaxWidth()) {
-            Text("Change folder…")
+            Text(s.changeFolder)
         }
         folderMsg?.let {
             Spacer(Modifier.height(4.dp))
@@ -125,18 +148,18 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
         }
         Spacer(Modifier.height(20.dp))
 
-        Text("AI provider", style = MaterialTheme.typography.titleMedium)
+        Text(s.aiProvider, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
 
-        RadioRowS("OpenCode Zen (free models)", useZen) { useZen = true; model = Providers.ZEN_FREE_MODEL }
-        RadioRowS("My own API key", !useZen) { useZen = false; model = byo.defaultModel }
+        RadioRowS(s.useZenLabel, useZen) { useZen = true; model = Providers.ZEN_FREE_MODEL }
+        RadioRowS(s.useOwnLabel, !useZen) { useZen = false; model = byo.defaultModel }
         Spacer(Modifier.height(12.dp))
 
         if (!useZen) {
             ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
                 OutlinedTextField(
                     value = byo.label, onValueChange = {}, readOnly = true,
-                    label = { Text("Provider") },
+                    label = { Text(s.providerLabel) },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
                     modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
                 )
@@ -154,7 +177,7 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
         ExposedDropdownMenuBox(expanded = modelMenu, onExpandedChange = { modelMenu = it }) {
             OutlinedTextField(
                 value = model, onValueChange = { model = it }, singleLine = true,
-                label = { Text("Model") },
+                label = { Text(s.modelLabel) },
                 trailingIcon = {
                     if (modelOptions.isNotEmpty())
                         ExposedDropdownMenuDefaults.TrailingIcon(modelMenu)
@@ -181,16 +204,13 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
             }
         }
         if (modelOptions.isEmpty()) {
-            Text(
-                "Start the agent to load the live model list; or type a model id.",
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Text(s.modelListHint, style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = apiKey, onValueChange = { apiKey = it; saved = false },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text(if (useZen) "OpenCode Zen API key" else "API key") },
+            label = { Text(if (useZen) s.zenKeyLabel else s.apiKeyLabel) },
             singleLine = true,
         )
         Spacer(Modifier.height(16.dp))
@@ -203,19 +223,19 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
                 saved = true
             },
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Save credentials") }
+        ) { Text(s.saveCredentials) }
 
         if (saved) {
             Spacer(Modifier.height(12.dp))
             Text(
-                "Saved. Restart the agent (Stop → Start) to apply the new provider.",
+                s.savedRestartNote,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.primary,
             )
             if (AgentService.stateFlow.value is AgentService.AgentState.Running) {
                 Spacer(Modifier.height(8.dp))
                 Button(onClick = { AgentService.stop(context) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Stop agent now")
+                    Text(s.stopAgentNow)
                 }
             }
         }

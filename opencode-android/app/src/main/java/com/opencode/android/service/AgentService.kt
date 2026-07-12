@@ -115,13 +115,14 @@ class AgentService : LifecycleService() {
             Intent(this, AgentService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
+        val s = com.opencode.android.ui.stringsFor(OnboardingState(this).language)
         return NotificationCompat.Builder(this, App.AGENT_CHANNEL_ID)
-            .setContentTitle("OpenCode Agent")
-            .setContentText("Running in ${workdir.substringAfterLast('/')}")
+            .setContentTitle(s.notifTitle)
+            .setContentText(s.notifRunningIn(workdir.substringAfterLast('/')))
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(0, "Stop", stopIntent)
+            .addAction(0, s.notifStop, stopIntent)
             .build()
     }
 

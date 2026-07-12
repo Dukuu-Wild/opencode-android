@@ -51,6 +51,9 @@ class OpencodeClient(
         val reasoning: Boolean,
         val costInput: Double,
         val costOutput: Double,
+        // Selectable reasoning/effort presets keyed by name in the catalog; "default" is the
+        // no-op. Empty for models without variants (the effort switch is then hidden).
+        val variants: List<String>,
     ) {
         /** Compact capability line for pickers, e.g. "🆓 free · 128k ctx · 🖼 image-in · 🛠 tools". */
         fun capsLine(): String {
@@ -171,6 +174,7 @@ class OpencodeClient(
                     reasoning = caps?.optBoolean("reasoning") == true,
                     costInput = m.optJSONObject("cost")?.optDouble("input", 0.0) ?: 0.0,
                     costOutput = m.optJSONObject("cost")?.optDouble("output", 0.0) ?: 0.0,
+                    variants = m.optJSONObject("variants")?.keys()?.asSequence()?.toList().orEmpty(),
                 ))
             }
             break
@@ -248,21 +252,65 @@ class OpencodeClient(
     /** A running/finished assistant turn: latest text so far, whether it has completed. */
     data class Turn(val text: String, val done: Boolean, val hasAssistant: Boolean)
 
+    /** A file attached to a prompt. guestPath is the in-guest path, e.g. /projects/sub/a.md. */
+    data class Attachment(val guestPath: String, val filename: String, val mime: String)
+
+    /** A user/built-in slash command from GET /command. */
+    data class Command(val name: String, val description: String)
+
     /**
      * Start a turn asynchronously (POST prompt_async returns 204 immediately). The turn runs
      * server-side regardless of the client connection, so there is no long-held request to time
      * out on complex/subagent research (request 1). Poll [latestTurn] for progress + completion.
+     *
+     * @param variant optional reasoning/effort preset (a key from the model's variants map;
+     *   null or "default" means the model default).
+     * @param attachments files sent as file parts alongside the text; opencode resolves the
+     *   file:// url inside the guest (the project root is bound there).
      */
     suspend fun startTurn(
-        sessionId: String, text: String, providerId: String, model: String, directory: String? = null,
+        sessionId: String,
+        text: String,
+        providerId: String,
+        model: String,
+        directory: String? = null,
+        variant: String? = null,
+        attachments: List<Attachment> = emptyList(),
     ): Unit = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             if (providerId.isNotBlank() && model.isNotBlank()) {
                 put("model", JSONObject().apply { put("providerID", providerId); put("modelID", model) })
             }
-            put("parts", JSONArray().put(JSONObject().apply { put("type", "text"); put("text", text) }))
+            if (!variant.isNullOrBlank() && variant != "default") put("variant", variant)
+            val parts = JSONArray().put(JSONObject().apply { put("type", "text"); put("text", text) })
+            attachments.forEach { a ->
+                parts.put(JSONObject().apply {
+                    put("type", "file")
+                    put("mime", a.mime)
+                    put("filename", a.filename)
+                    put("url", "file://" + a.guestPath)
+                })
+            }
+            put("parts", parts)
         }
         post("/session/$sessionId/prompt_async" + dirQuery(directory), body.toString(), http)
+    }
+
+    /** All available slash commands (built-in + user), from GET /command. */
+    suspend fun listCommands(): List<Command> = withContext(Dispatchers.IO) {
+        val arr = JSONArray(get("/command"))
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Command(o.getString("name"), o.optString("description"))
+        }.sortedBy { it.name }
+    }
+
+    /** Run a slash command in a session (POST /session/:id/command). Async like a prompt. */
+    suspend fun runCommand(
+        sessionId: String, command: String, arguments: String = "", directory: String? = null,
+    ): Unit = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("command", command).put("arguments", arguments).toString()
+        post("/session/$sessionId/command" + dirQuery(directory), body, http)
     }
 
     /** Latest assistant message for the session: concatenated text, and whether it's finished. */

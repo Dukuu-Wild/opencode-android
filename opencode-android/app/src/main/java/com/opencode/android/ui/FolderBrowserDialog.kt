@@ -36,15 +36,29 @@ import java.io.File
 @Composable
 fun FolderBrowserDialog(
     start: String?,
-    onPick: (String) -> Unit,
     onDismiss: () -> Unit,
+    // Folder mode: shows "Use this folder" for the current directory. File mode: also lists
+    // files; tapping one calls onPickFile. Exactly one of onPick/onPickFile is used.
+    onPick: ((String) -> Unit)? = null,
+    onPickFile: ((File) -> Unit)? = null,
+    startLimit: String? = null,
 ) {
-    val rootLimit = remember { Environment.getExternalStorageDirectory().absolutePath }
+    val s = LocalStrings.current
+    // File mode is capped at the project root (start); folder mode at shared storage.
+    val rootLimit = remember {
+        startLimit ?: if (onPickFile != null && start != null) start
+        else Environment.getExternalStorageDirectory().absolutePath
+    }
     var dir by remember {
         mutableStateOf(start?.let { File(it) }?.takeIf { it.isDirectory } ?: File(rootLimit))
     }
     val subdirs = remember(dir) {
         dir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() } ?: emptyList()
+    }
+    val files = remember(dir, onPickFile) {
+        if (onPickFile == null) emptyList()
+        else dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }
             ?.sortedBy { it.name.lowercase() } ?: emptyList()
     }
 
@@ -54,7 +68,8 @@ fun FolderBrowserDialog(
     ) {
         Surface(Modifier.fillMaxSize().padding(10.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
             Column(Modifier.padding(12.dp)) {
-                Text("Choose project folder", style = MaterialTheme.typography.titleMedium)
+                Text(if (onPickFile != null) s.chooseFile else s.chooseProjectFolder,
+                    style = MaterialTheme.typography.titleMedium)
                 Text(dir.absolutePath, style = MaterialTheme.typography.bodySmall, maxLines = 2)
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 LazyColumn(Modifier.weight(1f)) {
@@ -74,10 +89,16 @@ fun FolderBrowserDialog(
                             Modifier.fillMaxWidth().clickable { dir = d }.padding(12.dp),
                         )
                     }
-                    if (subdirs.isEmpty()) {
+                    items(files) { f ->
+                        Text(
+                            "📄 ${f.name}",
+                            Modifier.fillMaxWidth().clickable { onPickFile?.invoke(f) }.padding(12.dp),
+                        )
+                    }
+                    if (subdirs.isEmpty() && files.isEmpty()) {
                         item {
                             Text(
-                                "(no subfolders)",
+                                s.noSubfolders,
                                 Modifier.padding(12.dp),
                                 style = MaterialTheme.typography.bodySmall,
                             )
@@ -90,8 +111,10 @@ fun FolderBrowserDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDismiss) { Text("✕ Cancel") }
-                    Button(onClick = { onPick(dir.absolutePath) }) { Text("Use this folder") }
+                    TextButton(onClick = onDismiss) { Text(s.cancel) }
+                    if (onPick != null) {
+                        Button(onClick = { onPick(dir.absolutePath) }) { Text(s.useThisFolder) }
+                    }
                 }
             }
         }

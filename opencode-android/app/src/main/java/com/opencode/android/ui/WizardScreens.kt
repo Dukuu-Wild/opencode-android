@@ -37,11 +37,12 @@ import java.io.File
 private fun WizardPage(
     title: String,
     onBack: (() -> Unit)? = null,
-    nextLabel: String = "Next →",
+    nextLabel: String? = null,
     nextEnabled: Boolean = true,
     onNext: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val s = LocalStrings.current
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.SpaceBetween,
@@ -55,21 +56,19 @@ private fun WizardPage(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = if (onBack != null) Arrangement.SpaceBetween else Arrangement.End,
         ) {
-            if (onBack != null) OutlinedButton(onClick = onBack) { Text("← Back") }
-            Button(onClick = onNext, enabled = nextEnabled) { Text(nextLabel) }
+            if (onBack != null) OutlinedButton(onClick = onBack) { Text(s.back) }
+            Button(onClick = onNext, enabled = nextEnabled) { Text(nextLabel ?: s.next) }
         }
     }
 }
 
 @Composable
 fun WelcomeScreen(onNext: () -> Unit) {
-    WizardPage(title = "🤖 OpenCode for Android", onNext = onNext) {
-        Text("Your AI coding agent. Works with local files, runs entirely on this device.")
+    val s = LocalStrings.current
+    WizardPage(title = s.welcomeTitle, onNext = onNext) {
+        Text(s.welcomeBody1)
         Spacer(Modifier.height(8.dp))
-        Text(
-            "Setup takes four short steps: storage access, project folder, AI provider key, start.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        Text(s.welcomeBody2, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -80,18 +79,19 @@ fun StorageScreen(
     onBack: () -> Unit,
     onNext: () -> Unit,
 ) {
+    val s = LocalStrings.current
     WizardPage(
-        title = "Step 2 of 4: Storage",
+        title = s.storageTitle,
         onBack = onBack,
         onNext = onNext,
         nextEnabled = granted,
     ) {
-        Text("The agent needs access to your documents to read and write project files.")
+        Text(s.storageBody)
         Spacer(Modifier.height(16.dp))
         if (granted) {
-            Text("✅ Storage access granted")
+            Text(s.storageGranted)
         } else {
-            Button(onClick = onRequest) { Text("Grant storage access") }
+            Button(onClick = onRequest) { Text(s.storageGrant) }
         }
     }
 }
@@ -109,8 +109,9 @@ fun FolderScreen(
     var path by remember { mutableStateOf(defaultPath) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    val s = LocalStrings.current
     WizardPage(
-        title = "Step 3 of 4: Project Folder",
+        title = s.folderTitle,
         onBack = onBack,
         onNext = {
             val dir = File(path)
@@ -120,17 +121,17 @@ fun FolderScreen(
                 }
                 onNext(dir.absolutePath)
             } else {
-                error = "Cannot create folder — check the path and storage permission."
+                error = s.folderCreateError
             }
         },
     ) {
-        Text("The agent will work inside this folder (created if missing):")
+        Text(s.folderBody)
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(
             value = path,
             onValueChange = { path = it; error = null },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Folder path") },
+            label = { Text(s.folderPathLabel) },
             isError = error != null,
             supportingText = { error?.let { Text(it) } },
         )
@@ -170,10 +171,11 @@ fun ApiKeyScreen(
     var expanded by remember { mutableStateOf(false) }
     var model by remember { mutableStateOf(Providers.byo.first().defaultModel) }
 
+    val s = LocalStrings.current
     WizardPage(
-        title = "Step 4 of 4: AI Provider",
+        title = s.apiTitle,
         onBack = onBack,
-        nextLabel = "Start",
+        nextLabel = s.start,
         nextEnabled = apiKey.isNotBlank(),
         onNext = {
             if (useZen) onFinish(Providers.ZEN_ID, apiKey.trim(), Providers.ZEN_FREE_MODEL)
@@ -181,18 +183,15 @@ fun ApiKeyScreen(
         },
     ) {
         // Choice: Zen (default, zero-setup) vs bring-your-own key
-        RadioRow("Use OpenCode Zen (free models)", useZen) { useZen = true }
-        RadioRow("Use my own API key", !useZen) { useZen = false }
+        RadioRow(s.useZenLabel, useZen) { useZen = true }
+        RadioRow(s.useOwnLabel, !useZen) { useZen = false }
         Spacer(Modifier.height(12.dp))
 
         if (useZen) {
-            Text(
-                "Free hosted models, no credit card. Get a key (opens browser), then paste it below.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Text(s.zenBody, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = { uriHandler.openUri(Providers.ZEN_CONSOLE_URL) }) {
-                Text("Get a free Zen key ↗")
+                Text(s.zenGetKey)
             }
         } else {
             ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
@@ -200,7 +199,7 @@ fun ApiKeyScreen(
                     value = byo.label,
                     onValueChange = {},
                     readOnly = true,
-                    label = { Text("Provider") },
+                    label = { Text(s.providerLabel) },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
                     modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
                 )
@@ -218,7 +217,7 @@ fun ApiKeyScreen(
                 value = model,
                 onValueChange = { model = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Model") },
+                label = { Text(s.modelLabel) },
                 singleLine = true,
             )
         }
@@ -228,14 +227,11 @@ fun ApiKeyScreen(
             value = apiKey,
             onValueChange = { apiKey = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text(if (useZen) "OpenCode Zen API key" else "API key") },
+            label = { Text(if (useZen) s.zenKeyLabel else s.apiKeyLabel) },
             singleLine = true,
         )
         Spacer(Modifier.height(8.dp))
-        Text(
-            "The key is stored only inside the agent's private storage (auth.json, chmod 600).",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        Text(s.keyStorageNote, style = MaterialTheme.typography.bodySmall)
     }
 }
 

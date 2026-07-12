@@ -37,6 +37,7 @@ fun MainScreen(
     onOpenSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val s = LocalStrings.current
     val agentState by AgentService.stateFlow.collectAsState()
     var installProgress by remember { mutableStateOf<Int?>(null) }
     var installed by remember { mutableStateOf(false) }
@@ -53,6 +54,9 @@ fun MainScreen(
             installer.writeAuth(onboarding.providerId, key, onboarding.model)
             PendingSecrets.apiKey = null
         }
+        // Keep the guest's answer-language instruction in sync with the saved UI language
+        // (covers first run after install/update, before Settings was ever opened).
+        installer.setLanguageInstruction(onboarding.language == "ru")
         installed = true
         // Auto-start so the ~30 s Bun boot happens while the user reads the main screen, not when
         // they tap Open Chat (request 5). Only if configured and not already running.
@@ -67,69 +71,65 @@ fun MainScreen(
     ) {
         Text("OpenCode", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(4.dp))
-        Text("📁 ${onboarding.projectPath ?: "no folder selected"}",
+        Text("📁 ${onboarding.projectPath ?: s.noFolderSelected}",
             style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(4.dp))
         TextButton(onClick = onOpenSettings, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
-            Text("⚙ Provider settings")
+            Text(s.providerSettings)
         }
         Spacer(Modifier.height(20.dp))
 
         installProgress?.let { count ->
             CircularProgressIndicator()
             Spacer(Modifier.height(8.dp))
-            Text("Installing agent environment… ($count files)")
+            Text(s.installing(count))
             return@Column
         }
 
-        when (val s = agentState) {
+        when (val st = agentState) {
             is AgentService.AgentState.Stopped -> {
-                Text("⚪ Agent stopped")
+                Text(s.agentStopped)
                 Spacer(Modifier.height(16.dp))
                 Button(
                     enabled = installed && onboarding.projectPath != null,
                     onClick = { AgentService.start(context, onboarding.projectPath!!) },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Start Agent") }
+                ) { Text(s.startAgent) }
             }
             is AgentService.AgentState.Starting -> {
                 CircularProgressIndicator()
                 Spacer(Modifier.height(8.dp))
-                Text("Starting agent server… (up to ~30 s on older devices)")
+                Text(s.agentStarting)
                 Spacer(Modifier.height(16.dp))
                 // Warm-open: chat is usable during boot — pick a session, type, even send;
                 // the prompt is queued and fires as soon as the server is up.
-                Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth()) { Text("Open Chat") }
+                Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth()) { Text(s.openChat) }
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    "You can already pick a session and type — a sent message goes out " +
-                        "as soon as the agent is ready.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Text(s.warmOpenHint, style = MaterialTheme.typography.bodySmall)
             }
             is AgentService.AgentState.Running -> {
-                Text("🔵 Active — 127.0.0.1:${s.port}")
+                Text(s.agentActive("127.0.0.1:${st.port}"))
                 Spacer(Modifier.height(16.dp))
                 Button(
                     onClick = onOpenChat,
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Open Chat") }
+                ) { Text(s.openChat) }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = { AgentService.stop(context) },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Stop Agent") }
+                ) { Text(s.stopAgent) }
             }
             is AgentService.AgentState.Failed -> {
-                Text("🔴 Agent failed to start", color = MaterialTheme.colorScheme.error)
+                Text(s.agentFailed, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = { AgentService.start(context, onboarding.projectPath!!) },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Retry") }
+                ) { Text(s.retry) }
                 Spacer(Modifier.height(16.dp))
-                Text("Last log lines:", style = MaterialTheme.typography.labelMedium)
-                s.logTail.forEach { line ->
+                Text(s.lastLogLines, style = MaterialTheme.typography.labelMedium)
+                st.logTail.forEach { line ->
                     Text(line, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                 }
             }

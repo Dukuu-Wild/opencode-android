@@ -6,10 +6,13 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.opencode.android.ui.LocalStrings
+import com.opencode.android.ui.stringsFor
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -36,7 +39,9 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 val navController = rememberNavController()
                 val start = remember { if (onboarding.completed) "main" else "welcome" }
+                var language by remember { mutableStateOf(onboarding.language) }
 
+                CompositionLocalProvider(LocalStrings provides stringsFor(language)) {
                 Scaffold { padding ->
                     NavHost(
                         navController = navController,
@@ -92,9 +97,14 @@ class MainActivity : ComponentActivity() {
                             ChatScreen(onBack = { navController.popBackStack() })
                         }
                         composable("settings") {
-                            SettingsScreen(onboarding = onboarding, onBack = { navController.popBackStack() })
+                            SettingsScreen(
+                                onboarding = onboarding,
+                                onBack = { navController.popBackStack() },
+                                onLanguageChange = { language = it },
+                            )
                         }
                     }
+                }
                 }
             }
         }

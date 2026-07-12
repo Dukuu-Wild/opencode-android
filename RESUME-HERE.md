@@ -117,6 +117,34 @@ All three features verified on the Sony over ADB (screenshots at each step):
   paid claude-* models a free key can't use — cost is the practical availability signal).
 NOTE for release notes: the Zen catalog is auth-aware server-side but does NOT hide paid models
 from free keys — the 🆓/💲 badge is the user's guide; removed-model fallback keeps them unstuck.
+
+## Iteration 4 — RU localization + answer language + "+" panel trio (2026-07-12) — built, NOT device-tested
+(phone was unplugged; verify over ADB when back, then release with the Android-15 fix as v0.3.0)
+- **Localization (EN + ru-RU only)**: `ui/Strings.kt` — a `Strings` interface with `EnStrings`/`RuStrings`
+  objects behind `LocalStrings` (staticCompositionLocalOf). NOT Android resources — instant switch,
+  no activity recreation, fits "only two languages ever". MainActivity wraps NavHost in a
+  CompositionLocalProvider keyed on a `language` state; Settings switcher flips it live. Default =
+  device locale on first run (OnboardingState.language, "en"/"ru"). All wizard/main/settings/chat/
+  folder-browser strings + the foreground-notification are translated. Model capability badges
+  (ctx/MTok) stay untranslated on purpose (shared tech shorthand).
+- **Agent answers in RU**: RootfsInstaller.setLanguageInstruction(ru) writes
+  /root/.config/opencode/language.md and adds it to config `instructions` (read at agent startup).
+  The instruction: "reply in the user's message language; UI is Russian so default to Russian."
+  Applied on language switch (agent auto-restarts) and re-synced on every app open. Also handles
+  RU questions under an EN UI because it says "follow the user's message language". Config writes
+  now MERGE (updateConfig read-modify-write) so model/instructions don't clobber each other.
+- **"+" panel trio** (all API contracts verified from opencode v1.17.17 source, not guessed):
+  - Attach file: FolderBrowserDialog gained a file-pick mode (capped at project root); picking a
+    file adds a file part `{type:"file", url:"file:///projects/<rel>", filename, mime}` to the
+    prompt (canonical shape from SessionPrompt.resolvePromptParts). Chips above input, removable.
+  - Effort/reasoning: top-level `variant` on prompt_async (a key from the model's `variants` map;
+    "default"=no-op). Chip shows ONLY when the selected model exposes variants (big-pickle has none).
+  - /commands: GET /command → {name, description}[]; run via POST /session/:id/command
+    {command, arguments}. Listed in the panel, tap to run in the current session.
+  - OpencodeClient: ModelInfo.variants added; startTurn takes variant + attachments; added
+    listCommands()/runCommand().
+Verify on device: RU UI end-to-end + persists; agent answers RU to RU question; language.md written;
+attach a file → agent reads it; a model with variants shows the effort chip; /commands runs (e.g. /init).
 - **Change project folder**: Settings → "Change folder…" opens a real folder browser
   (`FolderBrowserDialog.kt`, capped at shared-storage root); picking a folder persists it and
   auto-restarts the agent with the new proot bind (stop → await Stopped → start). This is how a

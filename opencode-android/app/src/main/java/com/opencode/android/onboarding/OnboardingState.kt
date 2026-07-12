@@ -22,4 +22,10 @@ class OnboardingState(context: Context) {
     var model: String
         get() = prefs.getString("model", "")!!
         set(v) = prefs.edit().putString("model", v).apply()
+
+    /** UI + agent-answer language: "en" or "ru". First run defaults to the device locale. */
+    var language: String
+        get() = prefs.getString("language", null)
+            ?: if (java.util.Locale.getDefault().language == "ru") "ru" else "en"
+        set(v) = prefs.edit().putString("language", v).apply()
 }

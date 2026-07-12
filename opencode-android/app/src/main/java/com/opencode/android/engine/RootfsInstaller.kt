@@ -95,10 +95,42 @@ class RootfsInstaller(private val context: Context) {
         runCatching { Os.chmod(authFile.absolutePath, 0b110_000_000 /* 0600 */) }
 
         if (model.isNotBlank()) {
-            val cfg = File(rootfsDir, "root/.config/opencode/opencode.json")
-            cfg.parentFile?.mkdirs()
-            cfg.writeText("""{"${'$'}schema":"https://opencode.ai/config.json","model":"$providerId/$model"}""")
+            updateConfig { it.put("model", "$providerId/$model") }
         }
+    }
+
+    /**
+     * Points the agent's global config at a language instruction file (or removes it).
+     * opencode reads `instructions` at startup, so this applies on the next agent (re)start.
+     * The instruction also tells the model to follow the user's message language, which
+     * handles RU questions even before the UI language was switched.
+     */
+    fun setLanguageInstruction(russian: Boolean) {
+        val md = File(rootfsDir, "root/.config/opencode/language.md")
+        if (russian) {
+            md.parentFile?.mkdirs()
+            md.writeText(
+                "Always reply in the same language the user's message is written in.\n" +
+                    "The user's interface language is Russian: unless the user writes in " +
+                    "another language or explicitly asks otherwise, answer in Russian (по-русски).\n",
+            )
+            updateConfig {
+                it.put("instructions", org.json.JSONArray().put("/root/.config/opencode/language.md"))
+            }
+        } else {
+            md.delete()
+            updateConfig { it.remove("instructions") }
+        }
+    }
+
+    /** Read-modify-write of the guest opencode.json so independent settings don't clobber each other. */
+    private fun updateConfig(mutate: (org.json.JSONObject) -> Unit) {
+        val cfg = File(rootfsDir, "root/.config/opencode/opencode.json")
+        cfg.parentFile?.mkdirs()
+        val o = runCatching { org.json.JSONObject(cfg.readText()) }
+            .getOrDefault(org.json.JSONObject().put("\$schema", "https://opencode.ai/config.json"))
+        mutate(o)
+        cfg.writeText(o.toString())
     }
 
     private fun jsonEscape(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
