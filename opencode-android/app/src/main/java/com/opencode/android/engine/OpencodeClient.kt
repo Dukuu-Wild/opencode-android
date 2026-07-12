@@ -161,6 +161,45 @@ class OpencodeClient(
         }.ifBlank { "(no text in reply)" }
     }
 
+    /** A running/finished assistant turn: latest text so far, whether it has completed. */
+    data class Turn(val text: String, val done: Boolean, val hasAssistant: Boolean)
+
+    /**
+     * Start a turn asynchronously (POST prompt_async returns 204 immediately). The turn runs
+     * server-side regardless of the client connection, so there is no long-held request to time
+     * out on complex/subagent research (request 1). Poll [latestTurn] for progress + completion.
+     */
+    suspend fun startTurn(
+        sessionId: String, text: String, providerId: String, model: String, directory: String? = null,
+    ): Unit = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            if (providerId.isNotBlank() && model.isNotBlank()) {
+                put("model", JSONObject().apply { put("providerID", providerId); put("modelID", model) })
+            }
+            put("parts", JSONArray().put(JSONObject().apply { put("type", "text"); put("text", text) }))
+        }
+        post("/session/$sessionId/prompt_async" + dirQuery(directory), body.toString(), http)
+    }
+
+    /** Latest assistant message for the session: concatenated text, and whether it's finished. */
+    suspend fun latestTurn(sessionId: String): Turn = withContext(Dispatchers.IO) {
+        val arr = JSONArray(get("/session/$sessionId/message"))
+        if (arr.length() == 0) return@withContext Turn("", false, false)
+        val o = arr.getJSONObject(arr.length() - 1)
+        val info = o.optJSONObject("info")
+        if (info?.optString("role") != "assistant") return@withContext Turn("", false, false)
+        val done = info.optJSONObject("time")?.has("completed") == true ||
+            info.optString("finish").isNotBlank() || info.has("error")
+        val parts = o.optJSONArray("parts") ?: JSONArray()
+        val text = buildString {
+            for (j in 0 until parts.length()) {
+                val p = parts.getJSONObject(j)
+                if (p.optString("type") == "text") append(p.optString("text"))
+            }
+        }.trim()
+        Turn(text, done, true)
+    }
+
     private fun get(path: String): String {
         val req = Request.Builder().url(base + path).header("Authorization", auth).build()
         http.newCall(req).execute().use { resp ->

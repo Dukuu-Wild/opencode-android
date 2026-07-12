@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -107,9 +108,6 @@ fun ChatScreen(onBack: () -> Unit) {
     }
     val listState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val showSend = input.isNotBlank() || focused
 
     // A session's home directory is fixed server-side at creation; opencode calls realPath() on
     // it every turn, so if that folder is missing the turn crashes (ENOENT) no matter what
@@ -136,22 +134,34 @@ fun ChatScreen(onBack: () -> Unit) {
     fun newSession() {
         sessionMenuOpen = false
         scope.launch {
-            // Default to the root so the session sees all existing folders/files; the user can
-            // narrow it to a subfolder via the panel's folder picker.
-            val s = runCatching { client.createSession("New session", "/projects") }.getOrNull() ?: return@launch
+            // No title → opencode auto-names the session from the conversation topic (request 7).
+            val s = runCatching { client.createSession(null, "/projects") }.getOrNull() ?: return@launch
             sessions.add(0, s); sessionId = s.id; currentDir = "/projects"; messages.clear()
         }
     }
-    // Read a referenced .md from host storage (resolved against the session folder, then root)
-    // and show it in the overlay viewer.
-    fun openMd(name: String) {
+    fun refreshSessions() {
         scope.launch {
-            val base = running.workdir + currentDir.removePrefix("/projects")
-            val file = sequenceOf(java.io.File(base, name), java.io.File(running.workdir, name))
-                .firstOrNull { it.isFile }
+            val list = runCatching { client.listSessions() }.getOrNull() ?: return@launch
+            sessions.clear(); sessions.addAll(list)
+        }
+    }
+    // Read a referenced .md and show it in the overlay viewer. The agent may reference it as a
+    // guest path (/projects/… or /project/…), relative to the session folder, or a bare name —
+    // map all of those back to real host storage (request 6).
+    fun openMd(ref: String) {
+        scope.launch {
+            val root = java.io.File(running.workdir)
+            val sessionBase = java.io.File(running.workdir + currentDir.removePrefix("/projects"))
+            val candidates = when {
+                ref.startsWith("/projects") -> listOf(java.io.File(root, ref.removePrefix("/projects").trimStart('/')))
+                ref.startsWith("/project") -> listOf(java.io.File(root, ref.removePrefix("/project").trimStart('/')))
+                ref.startsWith("/") -> listOf(java.io.File(ref), java.io.File(root, ref.trimStart('/')))
+                else -> listOf(java.io.File(sessionBase, ref), java.io.File(root, ref))
+            }
+            val file = candidates.firstOrNull { it.isFile }
             val content = file?.let { runCatching { it.readText() }.getOrNull() }
-                ?: "*Could not open `$name`.*"
-            viewer = name to content
+                ?: "*Could not open `$ref`.*\n\nLooked in: ${candidates.joinToString("\n") { "- `${it.path}`" }}"
+            viewer = (file?.name ?: ref) to content
         }
     }
 
@@ -159,7 +169,7 @@ fun ChatScreen(onBack: () -> Unit) {
         status = try {
             val list = client.listSessions()
             sessions.clear(); sessions.addAll(list)
-            val s = list.firstOrNull() ?: client.createSession("Android session").also { sessions.add(it) }
+            val s = list.firstOrNull() ?: client.createSession(null).also { sessions.add(it) }
             sessionId = s.id
             currentDir = ensureDir(s.directory)
             messages.clear()
@@ -176,19 +186,43 @@ fun ChatScreen(onBack: () -> Unit) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
     }
 
+    fun setAgentMsg(i: Int, text: String) { if (i in messages.indices) messages[i] = ChatMsg("agent", text) }
+
     fun send() {
         val text = input.trim()
         val sid = sessionId ?: return
         if (text.isBlank() || busy) return
         input = ""
         messages.add(ChatMsg("you", text))
+        val agentIdx = messages.size
+        messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
         busy = true
         scope.launch {
-            val reply = try {
-                client.sendMessage(sid, text, running.providerId, model, currentDir)
-            } catch (t: Throwable) { "⚠️ ${t.message}" }
-            messages.add(ChatMsg("agent", reply))
+            // Async start → poll for progress. No long-held request, so complex/subagent research
+            // can't hit a client timeout (request 1), and partial output streams in (request 1/stream).
+            val started = runCatching { client.startTurn(sid, text, running.providerId, model, currentDir) }
+            if (started.isFailure) {
+                setAgentMsg(agentIdx, "⚠️ ${started.exceptionOrNull()?.message}")
+                if (input.isBlank()) input = text // restore prompt to resend/edit (request 3)
+                busy = false
+                return@launch
+            }
+            var lastText = ""
+            var stable = 0
+            val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
+            while (System.currentTimeMillis() < deadline) {
+                kotlinx.coroutines.delay(2000)
+                val turn = runCatching { client.latestTurn(sid) }.getOrNull() ?: continue
+                if (turn.hasAssistant && turn.text.isNotEmpty()) {
+                    setAgentMsg(agentIdx, turn.text)
+                    stable = if (turn.text == lastText) stable + 1 else 0
+                    lastText = turn.text
+                }
+                if (turn.done || (turn.hasAssistant && stable >= 4)) break
+            }
+            if (lastText.isBlank()) setAgentMsg(agentIdx, "(no reply — the turn may have failed; tap your message to resend)")
             busy = false
+            refreshSessions() // pick up opencode's auto-generated topic title (request 7)
         }
     }
 
@@ -200,7 +234,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 title = { Text("Chat — $status", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = { TextButton(onClick = onBack) { Text("←") } },
                 actions = {
-                    TextButton(onClick = { sessionMenuOpen = true }) { Text("Sessions ▾") }
+                    TextButton(onClick = { sessionMenuOpen = true; refreshSessions() }) { Text("Sessions ▾") }
                     DropdownMenu(expanded = sessionMenuOpen, onDismissRequest = { sessionMenuOpen = false }) {
                         DropdownMenuItem(
                             text = { Text("＋ New session") },
@@ -222,11 +256,8 @@ fun ChatScreen(onBack: () -> Unit) {
             InputBar(
                 input = input,
                 onInput = { input = it },
-                showSend = showSend,
                 sendEnabled = sessionId != null && !busy && input.isNotBlank(),
                 onSend = { send() },
-                focused = focused,
-                interaction = interaction,
                 panelOpen = panelOpen,
                 onTogglePanel = { panelOpen = !panelOpen },
                 model = model,
@@ -240,7 +271,7 @@ fun ChatScreen(onBack: () -> Unit) {
                     sessionMenuOpen = false
                     scope.launch {
                         val dir = ensureDir(if (name.isBlank()) "/projects" else "/projects/$name")
-                        val s = runCatching { client.createSession(name.ifBlank { "root" }, dir) }.getOrNull()
+                        val s = runCatching { client.createSession(null, dir) }.getOrNull()
                             ?: return@launch
                         sessions.add(0, s); sessionId = s.id; currentDir = dir; messages.clear()
                     }
@@ -254,7 +285,9 @@ fun ChatScreen(onBack: () -> Unit) {
             contentPadding = padding,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(messages) { m -> MessageBubble(m) { openMd(it) } }
+            items(messages) { m ->
+                MessageBubble(m, onOpenMd = { openMd(it) }, onUserTap = { input = it })
+            }
             if (busy) item {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.width(18.dp))
@@ -266,6 +299,7 @@ fun ChatScreen(onBack: () -> Unit) {
     }
 
     // In-app .md file viewer (overlay) — renders the referenced file with the same pipeline.
+    // Controls sit at the BOTTOM (easier thumb reach on a phone, request 6.2).
     viewer?.let { (name, content) ->
         Dialog(
             onDismissRequest = { viewer = null },
@@ -273,15 +307,20 @@ fun ChatScreen(onBack: () -> Unit) {
         ) {
             Surface(Modifier.fillMaxSize().padding(10.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        TextButton(onClick = { viewer = null }) { Text("✕ Close") }
-                        Text(name, style = MaterialTheme.typography.titleMedium)
-                    }
-                    HorizontalDivider()
                     Column(
-                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+                        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp),
                     ) {
                         AgentContent(content, { openMd(it) })
+                    }
+                    HorizontalDivider()
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { viewer = null }) { Text("✕ Close") }
+                        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                        // Discuss → fresh session pre-loaded to talk about this file (request 6.2)
+                        TextButton(onClick = {
+                            val n = name; viewer = null; newSession()
+                            input = "Read the file `$n` and let's discuss it: "
+                        }) { Text("Discuss ▸") }
                     }
                 }
             }
@@ -293,11 +332,8 @@ fun ChatScreen(onBack: () -> Unit) {
 private fun InputBar(
     input: String,
     onInput: (String) -> Unit,
-    showSend: Boolean,
     sendEnabled: Boolean,
     onSend: () -> Unit,
-    focused: Boolean,
-    interaction: MutableInteractionSource,
     panelOpen: Boolean,
     onTogglePanel: () -> Unit,
     model: String,
@@ -307,9 +343,12 @@ private fun InputBar(
     folderOptions: List<String>,
     onFolderChange: (String) -> Unit,
 ) {
+    // Expand only when there is text to type — an empty field stays 1 line so it doesn't eat the
+    // reading area even when focused (request 2). When expanded, + and Send sit above a full-width
+    // field; when collapsed, + sits inline before the field and there is no Send button.
+    val expanded = input.isNotBlank()
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
-            // Hideable panel (request 2): folder + model now; effort/+file// — soon.
             if (panelOpen) {
                 FolderChip(folder, folderOptions, onFolderChange)
                 ModelChip(model, modelOptions, onModelChange)
@@ -319,24 +358,31 @@ private fun InputBar(
                     modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
                 )
             }
-            // Send sits above-right of the field, only when focused or non-empty (2.1/2.2/2.3).
-            if (showSend) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (expanded) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                    Spacer(Modifier.weight(1f))
                     FilledIconButton(onClick = onSend, enabled = sendEnabled) { Text("↑") }
                 }
-            }
-            Row(verticalAlignment = Alignment.Bottom) {
-                TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = onInput,
-                    modifier = Modifier.weight(1f),
-                    interactionSource = interaction,
+                    modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text("Ask anything…") },
-                    // rises for more room while typing (2.3), compact when idle
-                    minLines = if (focused) 3 else 1,
-                    maxLines = if (focused) 8 else 1,
+                    minLines = 3,
+                    maxLines = 8,
                 )
+            } else {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = onInput,
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Ask anything…") },
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -390,9 +436,12 @@ private fun compactMarkdownTypography() = markdownTypography(
     h4 = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
     h5 = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
     h6 = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+    // Monospace so code blocks / ASCII diagrams align (request 4)
+    code = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+    inlineCode = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
 )
 
-private val MD_REF = Regex("`?([\\w.\\-/А-Яа-яЁё]+\\.md)`?")
+private val MD_REF = Regex("`?(/?[\\w.\\-/А-Яа-яЁё]+\\.md)`?")
 /** Turn bare/backticked *.md filenames into tappable links (custom openmd: scheme). */
 private fun linkifyMd(text: String) =
     MD_REF.replace(text) { m -> "[${m.groupValues[1]}](openmd:${m.groupValues[1]})" }
@@ -498,7 +547,7 @@ private fun ScrollableTable(rows: List<List<String>>, onOpenMd: (String) -> Unit
 }
 
 @Composable
-private fun MessageBubble(m: ChatMsg, onOpenMd: (String) -> Unit) {
+private fun MessageBubble(m: ChatMsg, onOpenMd: (String) -> Unit, onUserTap: (String) -> Unit) {
     val mine = m.role == "you"
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp),
@@ -508,8 +557,9 @@ private fun MessageBubble(m: ChatMsg, onOpenMd: (String) -> Unit) {
             color = if (mine) MaterialTheme.colorScheme.primaryContainer
             else MaterialTheme.colorScheme.surfaceVariant,
             shape = MaterialTheme.shapes.medium,
-            // agent replies can be wide (tables/code) — give them room; user text hugs content
-            modifier = if (mine) Modifier else Modifier.fillMaxWidth(0.96f),
+            // agent replies can be wide (tables/code) — give them room; user text hugs content.
+            // Tapping your own message copies it back to the input to resend/edit (request 3).
+            modifier = if (mine) Modifier.clickable { onUserTap(m.text) } else Modifier.fillMaxWidth(0.96f),
         ) {
             if (mine) {
                 Text(m.text, modifier = Modifier.padding(10.dp), textAlign = TextAlign.End)

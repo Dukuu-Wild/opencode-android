@@ -54,3 +54,28 @@ model `big-pickle`.
   Shareable copy at `local-assets/dist/opencode-android-v0.1.0-beta.apk` (git-ignored).
 - NEXT: gather friend feedback → bugfix/enhance iteration → set up release signing keystore →
   F-Droid (add fdroid metadata + reproducible rootfs build).
+
+## Iteration 2 — usage-feedback fixes (2026-07-12) — built, NOT yet device-tested
+New APK: local-assets/dist/opencode-android-v0.2.0-beta.apk (~92 MB). Test on phone next.
+Done (all compile-clean):
+- #1 Complex-research "timeout" fixed: chat now uses async start (POST prompt_async) + 2s polling of
+  GET /session/:id/message (OpencodeClient.startTurn/latestTurn). No long-held request → no client
+  timeout; partial reply streams into a live bubble; completes on time.completed / finish / stability.
+- #2 Input: expands only when it has text (empty stays 1 line even when focused); when expanded, +
+  (panel) is top-left and Send (↑) top-right ABOVE a full-width field; collapsed = + | field, no Send.
+- #3 Resend: on failure the prompt is restored to the input; tapping your own message copies it back
+  to the input to edit/resend.
+- #4 Code blocks / ASCII use Monospace (markdownTypography code/inlineCode).
+- #5 Agent auto-starts on app open (MainScreen) so the ~30s Bun boot warms before Open Chat. (The 30s
+  is Bun serve startup per launch — can't be cached; keeping the service alive avoids re-paying it.)
+- #6 Chat-referenced files open: openMd() maps guest /projects and /project paths back to host storage
+  (+ regex captures leading slash). Was showing /projects/file.md and failing.
+- #6.2 .md viewer controls moved to the BOTTOM; added "Discuss ▸" → new session pre-loaded to talk
+  about the file.
+- #7 Sessions auto-named by topic: createSession passes NO title (opencode auto-titles from the convo);
+  session list refreshes after each turn and when the Sessions menu opens.
+DEFERRED to next iteration:
+- #6.1 Register app as system .md opener (intent-filter) — needs a standalone viewer that works without
+  the agent running; larger change.
+- #2.1 scroll-jump — likely reduced (input no longer stays expanded), but confirm on device.
+Verify on device tomorrow: streaming/long research completes; input UX; file open; discuss; session titles.

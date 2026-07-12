@@ -54,6 +54,12 @@ fun MainScreen(
             PendingSecrets.apiKey = null
         }
         installed = true
+        // Auto-start so the ~30 s Bun boot happens while the user reads the main screen, not when
+        // they tap Open Chat (request 5). Only if configured and not already running.
+        val proj = onboarding.projectPath
+        if (proj != null && AgentService.stateFlow.value is AgentService.AgentState.Stopped) {
+            AgentService.start(context, proj)
+        }
     }
 
     Column(
