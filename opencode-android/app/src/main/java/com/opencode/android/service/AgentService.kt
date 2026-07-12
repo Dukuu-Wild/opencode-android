@@ -87,8 +87,19 @@ class AgentService : LifecycleService() {
             state.value = if (up) {
                 AgentState.Running(port, password, workdir, providerId, model)
             } else {
+                // Assemble a self-contained diagnostic bundle BEFORE stop() tears things down:
+                // device facts + the guest's own opencode log (real stack trace) + our streamed
+                // stdout tail. One screenshot/copy is then enough to diagnose remotely.
+                val diag = buildList {
+                    addAll(runtime.deviceDiagnostics())
+                    add("── opencode log ──")
+                    val guest = runtime.guestOpencodeLogTail(60)
+                    if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
+                    add("── serve stdout ──")
+                    addAll(runtime.recentLog().takeLast(40))
+                }
                 runtime.stop()
-                AgentState.Failed(runtime.recentLog().takeLast(30))
+                AgentState.Failed(diag)
             }
         }
     }

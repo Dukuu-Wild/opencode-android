@@ -97,6 +97,24 @@ Verified on device: agent auto-start (#5, both warm+cold ~40s), async send→pol
 input expand/collapse UX (#2), typed text integrity, session list/switch/new.
 NOT yet verified (needs longer manual use): long-research turn (>1 min), file open (#6), Discuss (#6.2).
 
+## Iteration 5 — remote diagnostics + fake-kernel hack (2026-07-12) — Sony-regression-tested ✓
+Aimed at the Android-15 startup crash (friend can install a build but can't visit soon).
+- proot now passes `-k 4.4.0` (FAKE_KERNEL_RELEASE): reports a pre-io_uring (kernel 5.1) release to
+  the guest so Bun/musl paths that version-gate io_uring take the old-kernel fallback. `-k` only
+  changes uname(2) — no runtime cost, no real syscall change, safe to keep forever; kept BELOW every
+  target's real kernel so nothing attempts an unsupported feature. May or may not fix the crash
+  (only helps if the failure is version-gated, not a hard EPERM on the syscall) — the logs will tell.
+- `opencode serve` now runs with `--print-logs --log-level DEBUG`. Verified on the Sony: opencode's
+  structured log lines now stream into our logcat/buffer (weren't before).
+- Failure screen is now a self-contained diagnostic bundle (ProotRuntime.deviceDiagnostics +
+  guestOpencodeLogTail + serve-stdout tail): Android/SDK, device, ABIs, real kernel, faked kernel,
+  page_size, /proc/version, then the guest opencode.log tail (real stack trace) and stdout tail.
+  Selectable + a "Copy diagnostics" button → friend screenshots or pastes one block.
+- Guest log path confirmed present: files/rootfs/root/.local/share/opencode/log/opencode.log.
+- Sony regression: still boots to Active with -k + debug flags. Failure-screen UI not visually
+  triggered on-device (Sony boots fine) but all data sources verified and it compiles.
+NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
+
 ## PENDING: Android 15 "Agent failed to start" (friend's phone)
 opencode prints `error: An unknown error occurred (Unexpected)` once per retry and exits — proot/Bun
 DID run, opencode crashes early in its own startup. Debug via ADB when the phone visits:

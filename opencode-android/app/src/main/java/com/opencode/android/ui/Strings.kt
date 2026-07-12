@@ -57,6 +57,8 @@ interface Strings {
     val agentFailed: String
     val retry: String
     val lastLogLines: String
+    val copyDiagnostics: String
+    val copiedToClipboard: String
 
     // Settings
     val settingsTitle: String
@@ -157,7 +159,9 @@ object EnStrings : Strings {
     override val stopAgent = "Stop Agent"
     override val agentFailed = "🔴 Agent failed to start"
     override val retry = "Retry"
-    override val lastLogLines = "Last log lines:"
+    override val lastLogLines = "Diagnostics (screenshot or copy this):"
+    override val copyDiagnostics = "Copy diagnostics"
+    override val copiedToClipboard = "Copied to clipboard"
 
     override val settingsTitle = "Settings"
     override val projectFolder = "Project folder"
@@ -257,7 +261,9 @@ object RuStrings : Strings {
     override val stopAgent = "Остановить агента"
     override val agentFailed = "🔴 Агент не запустился"
     override val retry = "Повторить"
-    override val lastLogLines = "Последние строки лога:"
+    override val lastLogLines = "Диагностика (сделайте скриншот или скопируйте):"
+    override val copyDiagnostics = "Скопировать диагностику"
+    override val copiedToClipboard = "Скопировано в буфер обмена"
 
     override val settingsTitle = "Настройки"
     override val projectFolder = "Папка проекта"
