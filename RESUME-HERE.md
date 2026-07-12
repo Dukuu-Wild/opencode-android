@@ -106,8 +106,17 @@ Also record model/Android build, `uname -r`, `getconf PAGE_SIZE`. Prime suspect:
 kernel 6.x but Android SELinux denies it to apps (Sony's 4.4 kernel never triggers that path) —
 candidate fix: proot `-k 4.14.0`. Fallback: build with `opencode serve --print-logs --log-level DEBUG`.
 
-## Iteration 3 — folder access, warm-open chat, model catalog UX (2026-07-12) — built, NOT device-tested
-(phone was unplugged; verify over ADB when reconnected, then release together with Android-15 fixes)
+## Iteration 3 — folder access, warm-open chat, model catalog UX (2026-07-12) — DEVICE-TESTED ✓
+All three features verified on the Sony over ADB (screenshots at each step):
+- Warm-open: sent "What is 2+2?" ~10 s into a cold boot → status "Starting agent — your message is
+  queued" → fired automatically on connect → reply "4". History loads into the same view.
+- Folder change: Settings → Change folder… → browsed up to Documents → agent auto-restarted with
+  the new bind (main screen shows new root, Active) → browsed back into OpenCode and restored.
+- Model picker: caps lines render — "big-pickle 🆓 free · 200k ctx", paid models show
+  "💲10/50 per MTok · 1M ctx" etc. (cost badge added after seeing the full Zen catalog lists
+  paid claude-* models a free key can't use — cost is the practical availability signal).
+NOTE for release notes: the Zen catalog is auth-aware server-side but does NOT hide paid models
+from free keys — the 🆓/💲 badge is the user's guide; removed-model fallback keeps them unstuck.
 - **Change project folder**: Settings → "Change folder…" opens a real folder browser
   (`FolderBrowserDialog.kt`, capped at shared-storage root); picking a folder persists it and
   auto-restarts the agent with the new proot bind (stop → await Stopped → start). This is how a

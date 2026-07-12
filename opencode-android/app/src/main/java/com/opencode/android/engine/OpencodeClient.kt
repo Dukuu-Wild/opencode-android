@@ -49,11 +49,18 @@ class OpencodeClient(
         val outputModalities: List<String>,
         val toolCall: Boolean,
         val reasoning: Boolean,
+        val costInput: Double,
+        val costOutput: Double,
     ) {
-        /** Compact capability line for pickers, e.g. "128k ctx · 🖼 image-in · 🛠 tools". */
+        /** Compact capability line for pickers, e.g. "🆓 free · 128k ctx · 🖼 image-in · 🛠 tools". */
         fun capsLine(): String {
             val parts = mutableListOf<String>()
-            if (contextTokens > 0) parts += "${contextTokens / 1000}k ctx"
+            // A free key can only use free models — surface cost first so users don't pick a
+            // model their token can't pay for.
+            parts += if (costInput == 0.0 && costOutput == 0.0) "🆓 free"
+            else "💲${fmtCost(costInput)}/${fmtCost(costOutput)} per MTok"
+            if (contextTokens >= 1_000_000) parts += "${contextTokens / 1_000_000}M ctx"
+            else if (contextTokens > 0) parts += "${contextTokens / 1000}k ctx"
             if ("image" in inputModalities) parts += "🖼 image-in"
             if ("audio" in inputModalities) parts += "🎤 voice-in"
             if ("video" in inputModalities) parts += "🎞 video-in"
@@ -64,6 +71,9 @@ class OpencodeClient(
             if (reasoning) parts += "💭 reasoning"
             return parts.joinToString(" · ")
         }
+
+        private fun fmtCost(v: Double): String =
+            if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
     }
 
     /** Model catalog for one provider, plus that provider's recommended default id. */
@@ -155,6 +165,8 @@ class OpencodeClient(
                     outputModalities = modality("output"),
                     toolCall = m.optBoolean("tool_call", false),
                     reasoning = m.optBoolean("reasoning", false),
+                    costInput = m.optJSONObject("cost")?.optDouble("input", 0.0) ?: 0.0,
+                    costOutput = m.optJSONObject("cost")?.optDouble("output", 0.0) ?: 0.0,
                 ))
             }
             break
