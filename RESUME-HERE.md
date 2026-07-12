@@ -96,3 +96,34 @@ Fixed:
 Verified on device: agent auto-start (#5, both warm+cold ~40s), async send→poll→reply (#1),
 input expand/collapse UX (#2), typed text integrity, session list/switch/new.
 NOT yet verified (needs longer manual use): long-research turn (>1 min), file open (#6), Discuss (#6.2).
+
+## PENDING: Android 15 "Agent failed to start" (friend's phone)
+opencode prints `error: An unknown error occurred (Unexpected)` once per retry and exits — proot/Bun
+DID run, opencode crashes early in its own startup. Debug via ADB when the phone visits:
+`adb logcat -d -s ProotRuntime` and
+`adb shell run-as com.opencode.android sh -c "tail -n 100 files/rootfs/root/.local/share/opencode/log/*.log"`.
+Also record model/Android build, `uname -r`, `getconf PAGE_SIZE`. Prime suspect: Bun tries io_uring on
+kernel 6.x but Android SELinux denies it to apps (Sony's 4.4 kernel never triggers that path) —
+candidate fix: proot `-k 4.14.0`. Fallback: build with `opencode serve --print-logs --log-level DEBUG`.
+
+## Iteration 3 — folder access, warm-open chat, model catalog UX (2026-07-12) — built, NOT device-tested
+(phone was unplugged; verify over ADB when reconnected, then release together with Android-15 fixes)
+- **Change project folder**: Settings → "Change folder…" opens a real folder browser
+  (`FolderBrowserDialog.kt`, capped at shared-storage root); picking a folder persists it and
+  auto-restarts the agent with the new proot bind (stop → await Stopped → start). This is how a
+  user points the agent at e.g. their Books folder for reorganizing — anything outside the bound
+  root is invisible to the guest, "just typing the path" can never work.
+- **Warm-open chat** (hide the ~30-40s boot under typing time): Open Chat is available while the
+  agent is Starting (and MainScreen shows it during boot). Sessions menu works from a local cache
+  (`sessions_cache` prefs, refreshed on every listSessions); picking/creating a session while
+  booting is honored on connect; a prompt sent during boot is queued (`pending`) and fired by the
+  connect effect; on startup failure the queued prompt is restored to the input. ChatScreen now
+  works with a nullable client; it also kicks the service if entered while Stopped.
+- **Model catalog UX**: `listModels` now returns per-model capabilities parsed from
+  /config/providers (context size, input/output modalities incl. image/voice, tool-call,
+  reasoning) — shown as a caps line under each id in both the chat quick-pick and Settings.
+  The chat picker re-queries the live catalog on every open (Zen rotates its free list), and if
+  the selected model vanished the app falls back to the server default and says so in the status
+  bar (no more dead-model deadlock). Catalog is auth-aware server-side (reflects current token).
+Next release = v0.3.0 together with Android-15 fix. Verify on device: warm-open queue path
+(open chat during boot, send, watch it fire), folder change → agent rebinds, model caps lines.

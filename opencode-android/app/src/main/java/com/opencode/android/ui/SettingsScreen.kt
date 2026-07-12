@@ -28,8 +28,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.opencode.android.engine.OpencodeClient
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,18 +60,47 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
     }
     var apiKey by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf(false) }
+    var showFolderBrowser by remember { mutableStateOf(false) }
+    var folderMsg by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     // Live model catalog from the running server (empty if agent stopped).
     val running = AgentService.stateFlow.collectAsState().value as? AgentService.AgentState.Running
-    var modelOptions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var modelOptions by remember { mutableStateOf<List<OpencodeClient.ModelInfo>>(emptyList()) }
     var modelMenu by remember { mutableStateOf(false) }
     val providerId = if (useZen) Providers.ZEN_ID else byo.id
     LaunchedEffect(running, providerId) {
         modelOptions = if (running != null) {
             runCatching {
-                OpencodeClient(running.port, running.password).listModels(providerId).ids
+                OpencodeClient(running.port, running.password).listModels(providerId).models
             }.getOrDefault(emptyList())
         } else emptyList()
+    }
+
+    if (showFolderBrowser) {
+        FolderBrowserDialog(
+            start = onboarding.projectPath,
+            onDismiss = { showFolderBrowser = false },
+            onPick = { path ->
+                showFolderBrowser = false
+                onboarding.projectPath = path
+                folderMsg = "Restarting agent in $path…"
+                // The bind is fixed at proot launch, so a folder change needs a full
+                // stop → start. Wait for the service to actually reach Stopped, else the
+                // new start sees the old runtime still alive and keeps the old bind.
+                scope.launch {
+                    AgentService.stop(context)
+                    withTimeoutOrNull(10_000) {
+                        AgentService.stateFlow.first {
+                            it is AgentService.AgentState.Stopped || it is AgentService.AgentState.Failed
+                        }
+                    }
+                    AgentService.start(context, path)
+                    folderMsg = "Agent restarting in $path (existing sessions keep pointing " +
+                        "at the old folder's files)"
+                }
+            },
+        )
     }
 
     Column(
@@ -78,6 +111,20 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
             Text("Settings", style = MaterialTheme.typography.headlineSmall)
         }
         Spacer(Modifier.height(16.dp))
+
+        Text("Project folder", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(4.dp))
+        Text(onboarding.projectPath ?: "(not set)", style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(4.dp))
+        Button(onClick = { showFolderBrowser = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("Change folder…")
+        }
+        folderMsg?.let {
+            Spacer(Modifier.height(4.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+        }
+        Spacer(Modifier.height(20.dp))
+
         Text("AI provider", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
 
@@ -117,8 +164,18 @@ fun SettingsScreen(onboarding: OnboardingState, onBack: () -> Unit) {
             if (modelOptions.isNotEmpty()) {
                 ExposedDropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
                     modelOptions.forEach { m ->
-                        DropdownMenuItem(text = { Text(m) },
-                            onClick = { model = m; modelMenu = false })
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(m.id)
+                                    val caps = m.capsLine()
+                                    if (caps.isNotBlank()) {
+                                        Text(caps, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            },
+                            onClick = { model = m.id; modelMenu = false },
+                        )
                     }
                 }
             }

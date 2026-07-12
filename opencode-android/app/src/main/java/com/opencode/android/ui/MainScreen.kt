@@ -96,6 +96,16 @@ fun MainScreen(
                 CircularProgressIndicator()
                 Spacer(Modifier.height(8.dp))
                 Text("Starting agent server… (up to ~30 s on older devices)")
+                Spacer(Modifier.height(16.dp))
+                // Warm-open: chat is usable during boot — pick a session, type, even send;
+                // the prompt is queued and fires as soon as the server is up.
+                Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth()) { Text("Open Chat") }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "You can already pick a session and type — a sent message goes out " +
+                        "as soon as the agent is ready.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             is AgentService.AgentState.Running -> {
                 Text("🔵 Active — 127.0.0.1:${s.port}")

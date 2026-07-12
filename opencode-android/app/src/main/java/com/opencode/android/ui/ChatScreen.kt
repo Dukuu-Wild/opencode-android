@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.TextRange
@@ -62,32 +63,74 @@ import androidx.compose.ui.window.DialogProperties
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownTypography
 import com.opencode.android.engine.OpencodeClient
+import com.opencode.android.onboarding.OnboardingState
 import com.opencode.android.service.AgentService
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 private data class ChatMsg(val role: String, val text: String)
+
+// Session list cache: lets the Sessions menu (and session pick) work during the ~30-40 s agent
+// boot, before the server can be asked. Refreshed on every successful listSessions.
+private fun saveSessionCache(prefs: android.content.SharedPreferences, list: List<OpencodeClient.Session>) {
+    val arr = JSONArray()
+    list.forEach { s ->
+        arr.put(JSONObject().put("id", s.id).put("title", s.title).put("directory", s.directory ?: ""))
+    }
+    prefs.edit().putString("sessions", arr.toString()).apply()
+}
+
+private fun loadSessionCache(prefs: android.content.SharedPreferences): List<OpencodeClient.Session> =
+    runCatching {
+        val arr = JSONArray(prefs.getString("sessions", "[]"))
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            OpencodeClient.Session(
+                o.getString("id"), o.optString("title"),
+                o.optString("directory").ifBlank { null },
+            )
+        }
+    }.getOrDefault(emptyList())
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(onBack: () -> Unit) {
     val agentState by AgentService.stateFlow.collectAsState()
     val running = agentState as? AgentService.AgentState.Running
+    val context = LocalContext.current
+    val onboarding = remember { OnboardingState(context) }
 
-    if (running == null) {
+    // Warm-open: the chat is fully usable while the agent boots — sessions come from a local
+    // cache and a sent prompt is queued until the server is up. Only an unconfigured install
+    // has nothing to show.
+    if (onboarding.projectPath == null) {
         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-            Text("Agent is not running. Start it from the main screen.")
+            Text("Complete the setup wizard first.")
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = onBack) { Text("← Back") }
         }
         return
     }
-
-    val client = remember(running.port, running.password) {
-        OpencodeClient(running.port, running.password)
+    // Entered chat with the agent stopped (after Stop, or Android killed the service) — kick it.
+    LaunchedEffect(agentState is AgentService.AgentState.Stopped) {
+        if (agentState is AgentService.AgentState.Stopped) {
+            AgentService.start(context, onboarding.projectPath!!)
+        }
+    }
+    val workdir = running?.workdir ?: onboarding.projectPath!!
+    val client = remember(running?.port, running?.password) {
+        running?.let { OpencodeClient(it.port, it.password) }
     }
     val scope = rememberCoroutineScope()
     val messages = remember { mutableStateListOf<ChatMsg>() }
-    val sessions = remember { mutableStateListOf<OpencodeClient.Session>() }
+    val sessionCache = remember {
+        context.getSharedPreferences("sessions_cache", android.content.Context.MODE_PRIVATE)
+    }
+    // Seed from the cache so the Sessions menu works before the server is reachable.
+    val sessions = remember {
+        mutableStateListOf<OpencodeClient.Session>().apply { addAll(loadSessionCache(sessionCache)) }
+    }
     // TextFieldValue (not String) so the cursor position survives the collapsed↔expanded
     // InputBar branch swap — a plain String resets the cursor to 0 on the first typed char.
     var input by remember { mutableStateOf(TextFieldValue("")) }
@@ -96,6 +139,10 @@ fun ChatScreen(onBack: () -> Unit) {
     var sessionMenuOpen by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Connecting…") }
     var busy by remember { mutableStateOf(false) }
+    // Warm-open queue: a prompt sent (and/or "new session" tapped) while the agent is still
+    // booting is held here and replayed by the connect effect once the server answers.
+    var pending by remember { mutableStateOf<String?>(null) }
+    var pendingNew by remember { mutableStateOf(false) }
     var panelOpen by remember { mutableStateOf(false) }
     // Guest directory for the current session ("/projects" = the curated root Documents/OpenCode;
     // each new session gets its own subfolder). Passed as ?directory= so the agent's file tools
@@ -103,13 +150,13 @@ fun ChatScreen(onBack: () -> Unit) {
     var currentDir by remember { mutableStateOf("/projects") }
     // In-app .md viewer overlay: (filename, rendered content) or null when closed.
     var viewer by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var model by remember(running.model) { mutableStateOf(running.model) }
-    var modelOptions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var model by remember(running?.model) { mutableStateOf(running?.model ?: onboarding.model) }
+    var modelOptions by remember { mutableStateOf<List<OpencodeClient.ModelInfo>>(emptyList()) }
     var folderOptions by remember { mutableStateOf<List<String>>(emptyList()) }
     // Refresh the subfolder list whenever the panel opens (picks up agent-created folders).
     LaunchedEffect(panelOpen) {
         if (panelOpen) folderOptions = runCatching {
-            java.io.File(running.workdir).listFiles()?.filter { it.isDirectory }
+            java.io.File(workdir).listFiles()?.filter { it.isDirectory }
                 ?.map { it.name }?.sorted() ?: emptyList()
         }.getOrDefault(emptyList())
     }
@@ -122,7 +169,7 @@ fun ChatScreen(onBack: () -> Unit) {
     fun ensureDir(dir: String?): String {
         if (dir == null || !dir.startsWith("/projects")) return "/projects"
         val sub = dir.removePrefix("/projects").trimStart('/')
-        if (sub.isNotEmpty()) runCatching { java.io.File(running.workdir, sub).mkdirs() }
+        if (sub.isNotEmpty()) runCatching { java.io.File(workdir, sub).mkdirs() }
         return dir
     }
 
@@ -130,26 +177,50 @@ fun ChatScreen(onBack: () -> Unit) {
         sessionId = s.id
         currentDir = ensureDir(s.directory)
         sessionMenuOpen = false
+        pendingNew = false
+        messages.clear()
+        val cl = client ?: return // picked from cache while booting — history loads on connect
         scope.launch {
-            messages.clear()
             // load by session id — the session carries its own directory server-side
-            runCatching { client.getMessages(s.id) }.getOrDefault(emptyList()).forEach { m ->
+            runCatching { cl.getMessages(s.id) }.getOrDefault(emptyList()).forEach { m ->
                 messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
             }
         }
     }
     fun newSession() {
         sessionMenuOpen = false
+        val cl = client ?: run {
+            // Booting: remember the choice; the connect effect creates the session server-side.
+            pendingNew = true; sessionId = null; currentDir = "/projects"; messages.clear(); return
+        }
         scope.launch {
             // No title → opencode auto-names the session from the conversation topic (request 7).
-            val s = runCatching { client.createSession(null, "/projects") }.getOrNull() ?: return@launch
+            val s = runCatching { cl.createSession(null, "/projects") }.getOrNull() ?: return@launch
             sessions.add(0, s); sessionId = s.id; currentDir = "/projects"; messages.clear()
         }
     }
     fun refreshSessions() {
+        val cl = client ?: return
         scope.launch {
-            val list = runCatching { client.listSessions() }.getOrNull() ?: return@launch
+            val list = runCatching { cl.listSessions() }.getOrNull() ?: return@launch
             sessions.clear(); sessions.addAll(list)
+            saveSessionCache(sessionCache, list)
+        }
+    }
+    // Providers rotate their catalogs (Zen's free list changes over time), so re-query on every
+    // picker open; if the selected model was removed, fall back to the server default so the
+    // user is never stuck sending to a dead model id.
+    fun refreshModels() {
+        val cl = client ?: return
+        scope.launch {
+            val pm = runCatching { cl.listModels(running?.providerId.orEmpty()) }.getOrNull()
+                ?: return@launch
+            modelOptions = pm.models
+            if (pm.models.isNotEmpty() && pm.models.none { it.id == model }) {
+                val fallback = pm.default ?: pm.models.first().id
+                status = "Model '$model' no longer offered — switched to $fallback"
+                model = fallback
+            }
         }
     }
     // Read a referenced .md and show it in the overlay viewer. The agent may reference it as a
@@ -157,8 +228,8 @@ fun ChatScreen(onBack: () -> Unit) {
     // map all of those back to real host storage (request 6).
     fun openMd(ref: String) {
         scope.launch {
-            val root = java.io.File(running.workdir)
-            val sessionBase = java.io.File(running.workdir + currentDir.removePrefix("/projects"))
+            val root = java.io.File(workdir)
+            val sessionBase = java.io.File(workdir + currentDir.removePrefix("/projects"))
             val candidates = when {
                 ref.startsWith("/projects") -> listOf(java.io.File(root, ref.removePrefix("/projects").trimStart('/')))
                 ref.startsWith("/project") -> listOf(java.io.File(root, ref.removePrefix("/project").trimStart('/')))
@@ -172,21 +243,16 @@ fun ChatScreen(onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(client) {
-        status = try {
-            val list = client.listSessions()
-            sessions.clear(); sessions.addAll(list)
-            val s = list.firstOrNull() ?: client.createSession(null).also { sessions.add(it) }
-            sessionId = s.id
-            currentDir = ensureDir(s.directory)
-            messages.clear()
-            client.getMessages(s.id).forEach { m ->
-                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+    // Boot-state status line (Running's "Ready" comes from the connect effect below send()).
+    LaunchedEffect(agentState) {
+        when (agentState) {
+            is AgentService.AgentState.Starting, is AgentService.AgentState.Stopped ->
+                status = "Starting agent…"
+            is AgentService.AgentState.Failed -> {
+                status = "Agent failed — Retry on the main screen"
+                pending?.let { setInput(it); pending = null } // give the queued prompt back
             }
-            modelOptions = runCatching { client.listModels(running.providerId).ids }.getOrDefault(emptyList())
-            "Ready"
-        } catch (t: Throwable) {
-            "Connect failed: ${t.message}"
+            else -> {}
         }
     }
     LaunchedEffect(messages.size) {
@@ -195,11 +261,19 @@ fun ChatScreen(onBack: () -> Unit) {
 
     fun setAgentMsg(i: Int, text: String) { if (i in messages.indices) messages[i] = ChatMsg("agent", text) }
 
-    fun send() {
-        val text = input.text.trim()
-        val sid = sessionId ?: return
+    fun sendText(raw: String) {
+        val text = raw.trim()
         if (text.isBlank() || busy) return
-        setInput("")
+        val cl = client
+        if (cl == null) {
+            // Agent still booting: show the bubble now, replay from the connect effect when up.
+            messages.add(ChatMsg("you", text))
+            pending = text
+            status = "Starting agent — your message is queued"
+            return
+        }
+        val sid = sessionId ?: return
+        val providerId = running?.providerId.orEmpty()
         messages.add(ChatMsg("you", text))
         val agentIdx = messages.size
         messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
@@ -207,7 +281,7 @@ fun ChatScreen(onBack: () -> Unit) {
         scope.launch {
             // Async start → poll for progress. No long-held request, so complex/subagent research
             // can't hit a client timeout (request 1), and partial output streams in (request 1/stream).
-            val started = runCatching { client.startTurn(sid, text, running.providerId, model, currentDir) }
+            val started = runCatching { cl.startTurn(sid, text, providerId, model, currentDir) }
             if (started.isFailure) {
                 setAgentMsg(agentIdx, "⚠️ ${started.exceptionOrNull()?.message}")
                 if (input.text.isBlank()) setInput(text) // restore prompt to resend/edit (request 3)
@@ -219,7 +293,7 @@ fun ChatScreen(onBack: () -> Unit) {
             val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
             while (System.currentTimeMillis() < deadline) {
                 kotlinx.coroutines.delay(2000)
-                val turn = runCatching { client.latestTurn(sid) }.getOrNull() ?: continue
+                val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
                 if (turn.hasAssistant && turn.text.isNotEmpty()) {
                     setAgentMsg(agentIdx, turn.text)
                     stable = if (turn.text == lastText) stable + 1 else 0
@@ -238,9 +312,44 @@ fun ChatScreen(onBack: () -> Unit) {
             if (title.isBlank() || title.startsWith("New session") || title == "(untitled)") {
                 val derived = text.lineSequence().first().trim()
                     .let { if (it.length > 44) it.take(44).trimEnd() + "…" else it }
-                if (derived.isNotBlank()) runCatching { client.renameSession(sid, derived) }
+                if (derived.isNotBlank()) runCatching { cl.renameSession(sid, derived) }
             }
             refreshSessions() // pick up the new/auto-generated topic title (request 7)
+        }
+    }
+    fun send() {
+        if (busy || input.text.isBlank()) return
+        val text = input.text
+        setInput("")
+        sendText(text)
+    }
+
+    // Connect once the server is up: sync sessions, honor choices made while booting
+    // (picked/new session), reload history, then replay the queued prompt.
+    LaunchedEffect(client) {
+        val cl = client ?: return@LaunchedEffect
+        status = try {
+            val list = cl.listSessions()
+            sessions.clear(); sessions.addAll(list)
+            saveSessionCache(sessionCache, list)
+            val s = when {
+                pendingNew -> cl.createSession(null, "/projects").also { sessions.add(0, it) }
+                else -> sessionId?.let { id -> list.firstOrNull { it.id == id } }
+                    ?: list.firstOrNull()
+                    ?: cl.createSession(null).also { sessions.add(it) }
+            }
+            pendingNew = false
+            sessionId = s.id
+            currentDir = ensureDir(s.directory)
+            messages.clear()
+            cl.getMessages(s.id).forEach { m ->
+                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+            }
+            refreshModels() // capability-annotated catalog + removed-model fallback
+            pending?.let { queued -> pending = null; sendText(queued) }
+            "Ready"
+        } catch (t: Throwable) {
+            "Connect failed: ${t.message}"
         }
     }
 
@@ -274,24 +383,28 @@ fun ChatScreen(onBack: () -> Unit) {
             InputBar(
                 input = input,
                 onInput = { input = it },
-                sendEnabled = sessionId != null && !busy && input.text.isNotBlank(),
+                // Sending is allowed while the agent boots — the prompt queues (one at a time).
+                sendEnabled = !busy && pending == null && input.text.isNotBlank(),
                 onSend = { send() },
                 panelOpen = panelOpen,
                 onTogglePanel = { panelOpen = !panelOpen },
                 model = model,
                 modelOptions = modelOptions,
                 onModelChange = { model = it },
+                onModelMenuOpen = { refreshModels() },
                 folder = currentDir.removePrefix("/projects/").removePrefix("/projects").ifBlank { "(root)" },
                 folderOptions = folderOptions,
                 // opencode binds a session's working dir at creation; a per-message override is
                 // ignored. So picking a folder starts a fresh session bound to that folder.
                 onFolderChange = { name ->
                     sessionMenuOpen = false
-                    scope.launch {
-                        val dir = ensureDir(if (name.isBlank()) "/projects" else "/projects/$name")
-                        val s = runCatching { client.createSession(null, dir) }.getOrNull()
-                            ?: return@launch
-                        sessions.add(0, s); sessionId = s.id; currentDir = dir; messages.clear()
+                    client?.let { cl ->
+                        scope.launch {
+                            val dir = ensureDir(if (name.isBlank()) "/projects" else "/projects/$name")
+                            val s = runCatching { cl.createSession(null, dir) }.getOrNull()
+                                ?: return@launch
+                            sessions.add(0, s); sessionId = s.id; currentDir = dir; messages.clear()
+                        }
                     }
                 },
             )
@@ -355,8 +468,9 @@ private fun InputBar(
     panelOpen: Boolean,
     onTogglePanel: () -> Unit,
     model: String,
-    modelOptions: List<String>,
+    modelOptions: List<OpencodeClient.ModelInfo>,
     onModelChange: (String) -> Unit,
+    onModelMenuOpen: () -> Unit,
     folder: String,
     folderOptions: List<String>,
     onFolderChange: (String) -> Unit,
@@ -371,7 +485,7 @@ private fun InputBar(
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
             if (panelOpen) {
                 FolderChip(folder, folderOptions, onFolderChange)
-                ModelChip(model, modelOptions, onModelChange)
+                ModelChip(model, modelOptions, onModelChange, onModelMenuOpen)
                 Text(
                     "effort · +file · /commands — coming next",
                     style = MaterialTheme.typography.labelSmall,
@@ -424,17 +538,36 @@ private fun FolderChip(folder: String, options: List<String>, onChange: (String)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelChip(model: String, options: List<String>, onChange: (String) -> Unit) {
+private fun ModelChip(
+    model: String,
+    options: List<OpencodeClient.ModelInfo>,
+    onChange: (String) -> Unit,
+    onOpen: () -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
         Text("Model:", style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
-        TextButton(onClick = { if (options.isNotEmpty()) open = true }) {
+        TextButton(onClick = {
+            onOpen() // re-query the live catalog — providers rotate their model lists
+            if (options.isNotEmpty()) open = true
+        }) {
             Text(model.ifBlank { "(default)" } + if (options.isNotEmpty()) " ▾" else "")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { m ->
-                DropdownMenuItem(text = { Text(m) }, onClick = { onChange(m); open = false })
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(m.id)
+                            val caps = m.capsLine()
+                            if (caps.isNotBlank()) {
+                                Text(caps, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    },
+                    onClick = { onChange(m.id); open = false },
+                )
             }
         }
     }

@@ -39,8 +39,37 @@ class OpencodeClient(
 
     data class Session(val id: String, val title: String, val directory: String? = null)
     data class Msg(val role: String, val text: String)
+
+    /** One model's capabilities, as reported by the server's models.dev-backed catalog. */
+    data class ModelInfo(
+        val id: String,
+        val name: String,
+        val contextTokens: Long,
+        val inputModalities: List<String>,
+        val outputModalities: List<String>,
+        val toolCall: Boolean,
+        val reasoning: Boolean,
+    ) {
+        /** Compact capability line for pickers, e.g. "128k ctx · 🖼 image-in · 🛠 tools". */
+        fun capsLine(): String {
+            val parts = mutableListOf<String>()
+            if (contextTokens > 0) parts += "${contextTokens / 1000}k ctx"
+            if ("image" in inputModalities) parts += "🖼 image-in"
+            if ("audio" in inputModalities) parts += "🎤 voice-in"
+            if ("video" in inputModalities) parts += "🎞 video-in"
+            if ("pdf" in inputModalities) parts += "📄 pdf"
+            if ("image" in outputModalities) parts += "🎨 image-out"
+            if ("audio" in outputModalities) parts += "🔊 voice-out"
+            if (toolCall) parts += "🛠 tools"
+            if (reasoning) parts += "💭 reasoning"
+            return parts.joinToString(" · ")
+        }
+    }
+
     /** Model catalog for one provider, plus that provider's recommended default id. */
-    data class ProviderModels(val ids: List<String>, val default: String?)
+    data class ProviderModels(val models: List<ModelInfo>, val default: String?) {
+        val ids: List<String> get() = models.map { it.id }
+    }
 
     /** Polls until the server answers /doc or the timeout elapses. Returns true when up. */
     suspend fun awaitReady(timeoutMs: Long = 120_000, isProcessAlive: () -> Boolean): Boolean =
@@ -99,21 +128,39 @@ class OpencodeClient(
         }
     }
 
-    /** Live model catalog from GET /config/providers for the given provider id. */
+    /**
+     * Live model catalog from GET /config/providers for the given provider id. The server
+     * builds this against the configured auth, so it reflects what the current token can use
+     * (Zen rotates its free list — callers should re-query when showing a picker).
+     */
     suspend fun listModels(providerId: String): ProviderModels = withContext(Dispatchers.IO) {
         val root = JSONObject(get("/config/providers"))
         val provs = root.optJSONArray("providers") ?: JSONArray()
-        var ids = emptyList<String>()
+        val list = mutableListOf<ModelInfo>()
         for (i in 0 until provs.length()) {
             val p = provs.getJSONObject(i)
-            if (p.optString("id") == providerId) {
-                val models = p.optJSONObject("models")
-                ids = models?.keys()?.asSequence()?.toList()?.sorted() ?: emptyList()
-                break
+            if (p.optString("id") != providerId) continue
+            val models = p.optJSONObject("models") ?: break
+            for (key in models.keys()) {
+                val m = models.optJSONObject(key) ?: continue
+                val mod = m.optJSONObject("modalities")
+                fun modality(name: String): List<String> =
+                    mod?.optJSONArray(name)?.let { a -> (0 until a.length()).map { a.optString(it) } }
+                        ?: emptyList()
+                list.add(ModelInfo(
+                    id = key,
+                    name = m.optString("name", key),
+                    contextTokens = m.optJSONObject("limit")?.optLong("context", 0L) ?: 0L,
+                    inputModalities = modality("input"),
+                    outputModalities = modality("output"),
+                    toolCall = m.optBoolean("tool_call", false),
+                    reasoning = m.optBoolean("reasoning", false),
+                ))
             }
+            break
         }
         val default = root.optJSONObject("default")?.optString(providerId)?.ifBlank { null }
-        ProviderModels(ids, default)
+        ProviderModels(list.sortedBy { it.id }, default)
     }
 
     suspend fun createSession(title: String?, directory: String? = null): Session = withContext(Dispatchers.IO) {
