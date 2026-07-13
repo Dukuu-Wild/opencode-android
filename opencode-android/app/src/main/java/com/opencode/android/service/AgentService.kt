@@ -83,14 +83,12 @@ class AgentService : LifecycleService() {
                 kotlinx.coroutines.delay(800)
                 val diag = buildList {
                     addAll(runtime.deviceDiagnostics())
-                    add("── failed syscalls before crash (deep trace) ──")
-                    add("(syscall → errno ×count; ENOENT is benign lib-search noise)")
-                    val fails = runtime.parseTraceFailures()
-                    if (fails.isEmpty()) add("(no failed syscalls captured — trace empty/timed out)")
-                    else addAll(fails)
                     add("── opencode log ──")
-                    val guest = runtime.guestOpencodeLogTail(40)
+                    val guest = runtime.guestOpencodeLogTail(30)
                     if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
+                    add("── last syscalls before crash (deep trace) ──")
+                    val tail = runtime.traceTail(120)
+                    if (tail.isEmpty()) add("(trace empty — timed out or no output)") else addAll(tail)
                 }
                 state.value = AgentState.Failed(diag)
             }

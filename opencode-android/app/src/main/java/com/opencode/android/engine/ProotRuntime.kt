@@ -92,8 +92,13 @@ class ProotRuntime(private val context: Context) {
             val tf = File(context.cacheDir, "deep-trace.txt").apply { delete() }
             traceFile = tf
             val prootCmd = prootArgs.joinToString(" ") { shellQuote(it) }
-            val shell = "$prootCmd 2>&1 | /system/bin/grep -aE 'sysexit end:.*= 0xf{6,}' " +
-                "| /system/bin/tail -n 3000 > ${shellQuote(tf.absolutePath)}"
+            // Keep the last MEANINGFUL syscalls before the crash: sysexit lines minus the
+            // busy-loop noise (clock/futex/sched/signals). Shows what opencode was actually doing
+            // when it threw — the failed-syscall approach was a dead end (all failures were benign,
+            // per the Sony baseline). tail keeps only the crash tail so the file stays small.
+            val noise = "clock_gettime|sched_yield|futex|madvise|rt_sig|nanosleep|getpid|gettid"
+            val shell = "$prootCmd 2>&1 | /system/bin/grep -a 'sysexit end:' " +
+                "| /system/bin/grep -avE '$noise' | /system/bin/tail -n 300 > ${shellQuote(tf.absolutePath)}"
             listOf("/system/bin/sh", "-c", shell)
         } else {
             traceFile = null
@@ -142,29 +147,24 @@ class ProotRuntime(private val context: Context) {
     fun recentLog(): List<String> = synchronized(logBuffer) { logBuffer.toList() }
 
     /**
-     * Decode the deep-trace file (proot -v 4 sysexit lines with negative results) into a compact,
-     * screenshot-friendly summary: "<syscall> → <ERRNO>  ×<count>", benign ENOENT (missing-file
-     * probing during library search) sorted last. The abnormal errno (e.g. an EPERM/ENOSYS on an
-     * io_uring/socket/prctl call) is the likely culprit behind the crash.
+     * The last meaningful syscalls before the crash, cleaned for readability: strips proot's
+     * "proot info: vpid N: sysexit end: " prefix and the trailing "[regs]", and annotates a
+     * negative result with its errno. Diffing this tail against a known-good (Sony) run pinpoints
+     * the operation opencode died on.
      */
-    fun parseTraceFailures(maxGroups: Int = 25): List<String> {
+    fun traceTail(maxLines: Int = 120): List<String> {
         val f = traceFile ?: return emptyList()
         if (!f.exists()) return emptyList()
-        // greedy .* so the final "= 0xffff…" (the RESULT, not an arg) is what we capture
-        val re = Regex("sysexit end: (\\w+).* = (0xf{6,}[0-9a-f]+)")
-        val counts = LinkedHashMap<String, Int>()
-        runCatching {
-            f.forEachLine { line ->
-                val m = re.find(line) ?: return@forEachLine
-                val errno = hexToErrno(m.groupValues[2]) ?: return@forEachLine
-                val key = "${m.groupValues[1]} → $errno"
-                counts[key] = (counts[key] ?: 0) + 1
+        val prefix = Regex("^.*sysexit end: ")
+        val regs = Regex(" \\[0x[0-9a-f]+,.*$")
+        val resultRe = Regex("= (0xf{6,}[0-9a-f]+)$")
+        return runCatching {
+            f.readLines().takeLast(maxLines).map { raw ->
+                val line = raw.replaceFirst(prefix, "").replaceFirst(regs, "").trim()
+                val errno = resultRe.find(line)?.groupValues?.get(1)?.let { hexToErrno(it) }
+                if (errno != null) "$line  [$errno]" else line
             }
-        }
-        return counts.entries
-            .sortedWith(compareBy({ it.key.endsWith("ENOENT") }, { -it.value }))
-            .take(maxGroups)
-            .map { "${it.key}  ×${it.value}" }
+        }.getOrDefault(emptyList())
     }
 
     /** proot renders a failed syscall's result as 2's-complement -errno (e.g. 0x…fe = -2). */
