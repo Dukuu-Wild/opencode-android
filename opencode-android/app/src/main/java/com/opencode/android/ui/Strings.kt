@@ -56,6 +56,7 @@ interface Strings {
     val stopAgent: String
     val agentFailed: String
     val retry: String
+    val retryDeep: String
     val lastLogLines: String
     val copyDiagnostics: String
     val copiedToClipboard: String
@@ -159,6 +160,7 @@ object EnStrings : Strings {
     override val stopAgent = "Stop Agent"
     override val agentFailed = "🔴 Agent failed to start"
     override val retry = "Retry"
+    override val retryDeep = "Retry with deep trace (diagnostics)"
     override val lastLogLines = "Diagnostics (screenshot or copy this):"
     override val copyDiagnostics = "Copy diagnostics"
     override val copiedToClipboard = "Copied to clipboard"
@@ -261,6 +263,7 @@ object RuStrings : Strings {
     override val stopAgent = "Остановить агента"
     override val agentFailed = "🔴 Агент не запустился"
     override val retry = "Повторить"
+    override val retryDeep = "Повтор с трассировкой (диагностика)"
     override val lastLogLines = "Диагностика (сделайте скриншот или скопируйте):"
     override val copyDiagnostics = "Скопировать диагностику"
     override val copiedToClipboard = "Скопировано в буфер обмена"

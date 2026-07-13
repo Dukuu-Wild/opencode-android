@@ -44,13 +44,13 @@ class AgentService : LifecycleService() {
                 val workdir = intent?.getStringExtra(EXTRA_WORKDIR) ?: run {
                     stopSelf(); return START_NOT_STICKY
                 }
-                startAgent(workdir)
+                startAgent(workdir, intent.getBooleanExtra(EXTRA_DEEP, false))
             }
         }
         return START_STICKY
     }
 
-    private fun startAgent(workdir: String) {
+    private fun startAgent(workdir: String, deep: Boolean = false) {
         val notification = buildNotification(workdir)
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -67,18 +67,49 @@ class AgentService : LifecycleService() {
 
         // Old ARMv8.0 CPUs intermittently crash Bun's JIT with SIGILL at startup even in compat
         // mode; a fresh start usually succeeds, so auto-retry a few times before giving up.
+        if (deep) {
+            // Deep trace: run once under proot -v 4 (very slow), wait for the crash, then decode
+            // the failed-syscall trace. Never awaits readiness — on the target it crashes.
+            lifecycleScope.launch {
+                val password = generatePassword()
+                val process = runtime.startServer(workdir, port, password, verbose = true)
+                val deadline = System.currentTimeMillis() + DEEP_TRACE_TIMEOUT_MS
+                while (process.isAlive && System.currentTimeMillis() < deadline) {
+                    kotlinx.coroutines.delay(1000)
+                }
+                // Ensure proot is dead so the shell's grep|tail pipe hits EOF and flushes the
+                // trace file, then give it a moment before parsing.
+                runtime.stop()
+                kotlinx.coroutines.delay(800)
+                val diag = buildList {
+                    addAll(runtime.deviceDiagnostics())
+                    add("── failed syscalls before crash (deep trace) ──")
+                    add("(syscall → errno ×count; ENOENT is benign lib-search noise)")
+                    val fails = runtime.parseTraceFailures()
+                    if (fails.isEmpty()) add("(no failed syscalls captured — trace empty/timed out)")
+                    else addAll(fails)
+                    add("── opencode log ──")
+                    val guest = runtime.guestOpencodeLogTail(40)
+                    if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
+                }
+                state.value = AgentState.Failed(diag)
+            }
+            return
+        }
+
         lifecycleScope.launch {
             var up = false
             var attempt = 0
             var password = ""
-            while (!up && attempt < MAX_START_ATTEMPTS) {
+            val maxAttempts = MAX_START_ATTEMPTS
+            while (!up && attempt < maxAttempts) {
                 attempt++
                 if (runtime.isRunning) runtime.stop()
                 password = generatePassword()
                 val process = runtime.startServer(workdir, port, password)
                 val client = OpencodeClient(port, password)
                 up = client.awaitReady { process.isAlive }
-                if (!up && attempt < MAX_START_ATTEMPTS) {
+                if (!up && attempt < maxAttempts) {
                     android.util.Log.w("AgentService", "start attempt $attempt failed (likely Bun SIGILL); retrying")
                     runtime.stop()
                     kotlinx.coroutines.delay(1500)
@@ -88,14 +119,14 @@ class AgentService : LifecycleService() {
                 AgentState.Running(port, password, workdir, providerId, model)
             } else {
                 // Assemble a self-contained diagnostic bundle BEFORE stop() tears things down:
-                // device facts + the guest's own opencode log (real stack trace) + our streamed
-                // stdout tail. One screenshot/copy is then enough to diagnose remotely.
+                // device facts + the guest's own opencode log + our streamed stdout tail. In deep
+                // mode, lead with the filtered failed-syscall lines — the likely culprit.
                 val diag = buildList {
                     addAll(runtime.deviceDiagnostics())
                     add("── opencode log ──")
                     val guest = runtime.guestOpencodeLogTail(60)
                     if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
-                    add("── serve stdout ──")
+                    add("── serve stdout tail ──")
                     addAll(runtime.recentLog().takeLast(40))
                 }
                 runtime.stop()
@@ -160,17 +191,21 @@ class AgentService : LifecycleService() {
 
     companion object {
         const val EXTRA_WORKDIR = "workdir"
+        const val EXTRA_DEEP = "deep"
         const val ACTION_STOP = "com.opencode.android.STOP"
         private const val NOTIF_ID = 1
         private const val MAX_START_ATTEMPTS = 4 // ARMv8.0 Bun SIGILL is intermittent; retry
+        private const val DEEP_TRACE_TIMEOUT_MS = 150_000L // proot -v 4 is ~10-50× slower
 
         /** Observed by the UI; single-process app so a static flow is sufficient. */
         val state: MutableStateFlow<AgentState> = MutableStateFlow(AgentState.Stopped)
         val stateFlow: StateFlow<AgentState> get() = state
 
-        fun start(context: Context, workdir: String) {
+        /** @param deep run proot with syscall tracing for the diagnostics screen (slow, one attempt). */
+        fun start(context: Context, workdir: String, deep: Boolean = false) {
             val intent = Intent(context, AgentService::class.java)
                 .putExtra(EXTRA_WORKDIR, workdir)
+                .putExtra(EXTRA_DEEP, deep)
             context.startForegroundService(intent)
         }
 

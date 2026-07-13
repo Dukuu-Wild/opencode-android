@@ -131,6 +131,13 @@ fun MainScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(s.retry) }
                 Spacer(Modifier.height(8.dp))
+                // Diagnostic retry: runs proot with syscall tracing so the failure bundle names the
+                // failing syscall. Slower; for sending diagnostics when normal retry keeps failing.
+                OutlinedButton(
+                    onClick = { AgentService.start(context, onboarding.projectPath!!, deep = true) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(s.retryDeep) }
+                Spacer(Modifier.height(8.dp))
                 val clipboard = LocalClipboardManager.current
                 var copied by remember { mutableStateOf(false) }
                 OutlinedButton(

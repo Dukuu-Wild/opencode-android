@@ -115,6 +115,22 @@ Aimed at the Android-15 startup crash (friend can install a build but can't visi
   triggered on-device (Sony boots fine) but all data sources verified and it compiles.
 NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
 
+## Iteration 6 — deep-trace diagnostic for the Android-15 crash (2026-07-13)
+On-wire session narrowed the A15 crash: `opencode --version` runs fine under proot+`-k`; `serve`
+loads config then dies during bootstrap — only in the app's untrusted_app sandbox (by-hand runas_app
+doesn't repro), regardless of internal-vs-/storage folder (storage bind ruled out), no SIGSYS. Real
+exception is masked by opencode's "(Unexpected)". Built a remote-usable trap:
+- Failed screen: 2nd button "Retry with deep trace" runs opencode under `proot -v 4` wrapped in
+  /system/bin/sh, greps only failed-syscall (negative-result) lines to cacheDir, decodes them to
+  "<syscall> → <ERRNO> ×count" (ENOENT sorted last = benign). Shows summary + guest log; copyable.
+- proot verbose format decoded on-device: -v4 sysexit result `= 0xffff…<-errno>` (256-lastByte).
+- Sony regression: normal boot still Active (deep path is opt-in only). Deep FAILURE-UI not
+  exercised on-device (Sony boots), but the sh|grep|tail pipeline + parse validated by-hand (618
+  benign failure lines for --version).
+- APK: local-assets/dist/opencode-android-v0.3.0-beta-deeptrace.apk. Friend flow: open → red screen →
+  "Повтор с трассировкой" → wait ~1-2 min → "Скопировать диагностику" → send. Abnormal errno on a
+  socket/io_uring/prctl syscall = culprit. F-Droid signing would NOT fix (same untrusted_app sandbox).
+
 ## PENDING: Android 15 "Agent failed to start" (friend's phone)
 opencode prints `error: An unknown error occurred (Unexpected)` once per retry and exits — proot/Bun
 DID run, opencode crashes early in its own startup. Debug via ADB when the phone visits:

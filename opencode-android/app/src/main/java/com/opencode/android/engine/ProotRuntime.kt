@@ -15,7 +15,11 @@ class ProotRuntime(private val context: Context) {
 
     @Volatile private var process: Process? = null
     @Volatile private var logThread: Thread? = null
+    @Volatile private var maxLogLines = LOG_LINES
+    @Volatile private var traceFile: File? = null
     private val logBuffer = ArrayDeque<String>(LOG_LINES)
+
+    private fun shellQuote(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
     val isRunning: Boolean get() = process?.isAlive == true
 
@@ -23,9 +27,14 @@ class ProotRuntime(private val context: Context) {
      * @param hostWorkdir absolute host path of the project folder (real POSIX path:
      *   /storage/emulated/0/... with all-files access, or a filesDir copy for the SAF path)
      * @param serverPassword per-session Basic Auth password for `opencode serve`
+     * @param verbose when true, run proot with syscall tracing (-v) and keep a large log ring so
+     *   the failing host syscall before a crash is captured. Diagnostic only — noisy and slow, so
+     *   it's the "Deep trace" retry path, never normal startup.
      */
-    fun startServer(hostWorkdir: String, port: Int, serverPassword: String): Process {
+    fun startServer(hostWorkdir: String, port: Int, serverPassword: String, verbose: Boolean = false): Process {
         check(!isRunning) { "opencode already running" }
+        maxLogLines = if (verbose) VERBOSE_LOG_LINES else LOG_LINES
+        synchronized(logBuffer) { logBuffer.clear() }
 
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val proot = File(nativeDir, "libproot.so")
@@ -45,7 +54,7 @@ class ProotRuntime(private val context: Context) {
         // abort (SIGABRT) on the next start (observed on-device 2026-07-09).
         val tmpDir = File(context.cacheDir, "proot-tmp").apply { deleteRecursively(); mkdirs() }
 
-        val cmd = listOf(
+        val prootArgs = listOf(
             proot.absolutePath,
             "-r", rootfs.absolutePath,
             "-b", "/dev",
@@ -58,6 +67,11 @@ class ProotRuntime(private val context: Context) {
             // safe to keep permanently. Kept BELOW every target's real kernel (Sony ≈4.x) so we
             // never make software attempt a feature the real kernel lacks.
             "-k", FAKE_KERNEL_RELEASE,
+        ) + (
+            // -v 4 prints each syscall's RESULT (sysexit), so a failed one shows as
+            // "= 0xffff…<-errno>". Only in the "Deep trace" retry (very noisy/slow).
+            if (verbose) listOf("-v", "4") else emptyList()
+        ) + listOf(
             // Bind the curated ROOT folder → /projects. Session subfolders live under it and
             // are reachable live (no restart), selected per-session via the API's ?directory=.
             "-b", "$hostWorkdir:/projects",
@@ -70,6 +84,21 @@ class ProotRuntime(private val context: Context) {
             // top-level "Unexpected" message) lands in our log buffer / diagnostics screen.
             "--print-logs", "--log-level", "DEBUG",
         )
+
+        // Deep trace produces enormous output, so instead of streaming it through the app we wrap
+        // proot in a shell that greps ONLY the failed-syscall (negative-result) lines on-device
+        // into a small file, then decode it after the crash (see parseTraceFailures).
+        val cmd: List<String> = if (verbose) {
+            val tf = File(context.cacheDir, "deep-trace.txt").apply { delete() }
+            traceFile = tf
+            val prootCmd = prootArgs.joinToString(" ") { shellQuote(it) }
+            val shell = "$prootCmd 2>&1 | /system/bin/grep -aE 'sysexit end:.*= 0xf{6,}' " +
+                "| /system/bin/tail -n 3000 > ${shellQuote(tf.absolutePath)}"
+            listOf("/system/bin/sh", "-c", shell)
+        } else {
+            traceFile = null
+            prootArgs
+        }
 
         val pb = ProcessBuilder(cmd).apply {
             redirectErrorStream(true)
@@ -94,10 +123,11 @@ class ProotRuntime(private val context: Context) {
                 // This runs on a background thread, so ANY uncaught throwable here would crash the
                 // whole app (that was the InterruptedIOException seen on the first on-device run).
                 try {
+                    val mirror = maxLogLines == LOG_LINES // avoid flooding logcat in verbose mode
                     p.inputStream.bufferedReader().forEachLine { line ->
-                        Log.i(TAG, line)
+                        if (mirror) Log.i(TAG, line)
                         synchronized(logBuffer) {
-                            if (logBuffer.size >= LOG_LINES) logBuffer.removeFirst()
+                            if (logBuffer.size >= maxLogLines) logBuffer.removeFirst()
                             logBuffer.addLast(line)
                         }
                     }
@@ -110,6 +140,40 @@ class ProotRuntime(private val context: Context) {
 
     /** Last output lines, for the diagnostics screen and startup-failure reporting. */
     fun recentLog(): List<String> = synchronized(logBuffer) { logBuffer.toList() }
+
+    /**
+     * Decode the deep-trace file (proot -v 4 sysexit lines with negative results) into a compact,
+     * screenshot-friendly summary: "<syscall> → <ERRNO>  ×<count>", benign ENOENT (missing-file
+     * probing during library search) sorted last. The abnormal errno (e.g. an EPERM/ENOSYS on an
+     * io_uring/socket/prctl call) is the likely culprit behind the crash.
+     */
+    fun parseTraceFailures(maxGroups: Int = 25): List<String> {
+        val f = traceFile ?: return emptyList()
+        if (!f.exists()) return emptyList()
+        // greedy .* so the final "= 0xffff…" (the RESULT, not an arg) is what we capture
+        val re = Regex("sysexit end: (\\w+).* = (0xf{6,}[0-9a-f]+)")
+        val counts = LinkedHashMap<String, Int>()
+        runCatching {
+            f.forEachLine { line ->
+                val m = re.find(line) ?: return@forEachLine
+                val errno = hexToErrno(m.groupValues[2]) ?: return@forEachLine
+                val key = "${m.groupValues[1]} → $errno"
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts.entries
+            .sortedWith(compareBy({ it.key.endsWith("ENOENT") }, { -it.value }))
+            .take(maxGroups)
+            .map { "${it.key}  ×${it.value}" }
+    }
+
+    /** proot renders a failed syscall's result as 2's-complement -errno (e.g. 0x…fe = -2). */
+    private fun hexToErrno(hex: String): String? {
+        val lastByte = runCatching { hex.takeLast(2).toInt(16) }.getOrNull() ?: return null
+        val errno = 256 - lastByte
+        if (errno !in 1..133) return null
+        return ERRNO[errno] ?: "E$errno"
+    }
 
     /**
      * Tail of opencode's own log file inside the guest — this holds the real stack trace behind
@@ -201,9 +265,19 @@ class ProotRuntime(private val context: Context) {
     companion object {
         private const val TAG = "ProotRuntime"
         private const val LOG_LINES = 400
+        private const val VERBOSE_LOG_LINES = 20000 // deep-trace ring: keep the syscalls before a crash
         const val DEFAULT_PORT = 4096
         // Pre-io_uring (kernel 5.1) release reported to the guest via proot -k. Below every
         // target's real kernel so no software attempts a feature the real kernel lacks.
         private const val FAKE_KERNEL_RELEASE = "4.4.0"
+
+        // Common Linux errno numbers → names, for decoding proot's negative syscall results.
+        private val ERRNO = mapOf(
+            1 to "EPERM", 2 to "ENOENT", 9 to "EBADF", 11 to "EAGAIN", 12 to "ENOMEM",
+            13 to "EACCES", 14 to "EFAULT", 16 to "EBUSY", 19 to "ENODEV", 22 to "EINVAL",
+            25 to "ENOTTY", 38 to "ENOSYS", 88 to "ENOTSOCK", 93 to "EPROTONOSUPPORT",
+            94 to "ESOCKTNOSUPPORT", 95 to "EOPNOTSUPP", 97 to "EAFNOSUPPORT", 110 to "ETIMEDOUT",
+            111 to "ECONNREFUSED",
+        )
     }
 }
