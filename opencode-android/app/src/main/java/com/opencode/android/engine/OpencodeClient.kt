@@ -313,6 +313,23 @@ class OpencodeClient(
         post("/session/$sessionId/command" + dirQuery(directory), body, http)
     }
 
+    /** Abort the running turn in a session (POST /session/:id/abort). Stops the agent (request 1). */
+    suspend fun abortTurn(sessionId: String, directory: String? = null): Unit = withContext(Dispatchers.IO) {
+        runCatching { post("/session/$sessionId/abort" + dirQuery(directory), "{}", http) }
+    }
+
+    /** Delete a session and its history (DELETE /session/:id) (request 2). */
+    suspend fun deleteSession(sessionId: String): Unit = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$base/session/$sessionId")
+            .header("Authorization", auth)
+            .delete()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            check(resp.isSuccessful) { "DELETE /session/$sessionId -> HTTP ${resp.code}" }
+        }
+    }
+
     /** Latest assistant message for the session: concatenated text, and whether it's finished. */
     suspend fun latestTurn(sessionId: String): Turn = withContext(Dispatchers.IO) {
         val arr = JSONArray(get("/session/$sessionId/message"))

@@ -115,6 +115,33 @@ Aimed at the Android-15 startup crash (friend can install a build but can't visi
   triggered on-device (Sony boots fine) but all data sources verified and it compiles.
 NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
 
+## Iteration 7 — usage-feedback batch 2 (2026-07-13) — compiles + installed, NOT yet UI-verified
+Built + installed on the Sony (launches healthy, not blank). Each new control compile-clean but
+needs interactive on-device verification (scripted ADB nav was flaky; ran low on context):
+- #1 STOP/abort (top ask): busy row has a "■ Stop" button → cancels poll job + POST /session/:id/abort
+  (OpencodeClient.abortTurn). turnJob tracked so Stop cancels the loop.
+- #8 stuck warning: if no new output for ~2 min and not done, the working row shows red stuckWarning
+  text + Stop (no auto-action, per user).
+- #2 delete session: trailing 🗑 on each Sessions-menu item → OpencodeClient.deleteSession
+  (DELETE /session/:id); switches away if the open one is deleted.
+- #3 .txt: MD_REF regex + table isMd now match .md AND .txt; openMd reads any text file.
+- #7 Settings model-only save: new "Save as default model" button (no key needed) →
+  RootfsInstaller.writeModel (writes only opencode.json model) + restart. Key field/"Save credentials"
+  stays separate for key changes.
+- #4 "Files (N)" chip in the expanded input row between + and Send: lists files the agent
+  touched/referenced this session (trackFiles scans replies via MD_REF; attachments added too),
+  tap → openMd. touchedFiles cleared on session switch. Inline links kept.
+- #5/#6 select+quote: agent replies + viewer wrapped in SelectionContainer (native long-press Copy);
+  "❝ Quote" button in the + panel inserts the clipboard as a `> quotation` into the input (repeat to
+  stack multiple quotes). Uses LocalClipboardManager.
+NEW strings added to Strings.kt (EN+RU): stopTurn, deleteSession, filesChip(n), quoteButton,
+stuckWarning, saveModel, saveModelHint, modelSaved.
+DEFERRED (told user): none from this batch; still pending from before: #6.1 system .md/.txt opener
+(intent-filter), SSE true-streaming (poll works), F-Droid signing.
+TEST TOMORROW: Stop mid-turn; long research >2min (stuck warn); delete session; open .txt; change
+default model in Settings w/o key; Files(N) chip populates + opens; select→Copy→Quote stacks.
+APK: opencode-android/app/build/outputs/apk/debug/app-debug.apk (installed on Sony).
+
 ## Iteration 6 — deep-trace diagnostic for the Android-15 crash (2026-07-13)
 On-wire session narrowed the A15 crash: `opencode --version` runs fine under proot+`-k`; `serve`
 loads config then dies during bootstrap — only in the app's untrusted_app sandbox (by-hand runas_app

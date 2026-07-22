@@ -66,6 +66,7 @@ fun SettingsScreen(
     }
     var apiKey by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf(false) }
+    var modelMsg by remember { mutableStateOf<String?>(null) }
     var showFolderBrowser by remember { mutableStateOf(false) }
     var folderMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -212,6 +213,26 @@ fun SettingsScreen(
             Text(s.modelListHint, style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.height(8.dp))
+        // Save just the default model — no API key needed (it's shared across all Zen models),
+        // then restart so the agent picks up the new default (request 7).
+        Button(
+            enabled = model.isNotBlank(),
+            onClick = {
+                onboarding.providerId = providerId
+                onboarding.model = model.trim()
+                RootfsInstaller(context).writeModel(providerId, model.trim())
+                modelMsg = s.modelSaved
+                restartAgent()
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(s.saveModel) }
+        Text(s.saveModelHint, style = MaterialTheme.typography.bodySmall)
+        modelMsg?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(s.aiProvider + " — " + s.apiKeyLabel, style = MaterialTheme.typography.labelMedium)
+        Spacer(Modifier.height(4.dp))
         OutlinedTextField(
             value = apiKey, onValueChange = { apiKey = it; saved = false },
             modifier = Modifier.fillMaxWidth(),

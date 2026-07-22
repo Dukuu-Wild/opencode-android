@@ -100,6 +100,15 @@ class RootfsInstaller(private val context: Context) {
     }
 
     /**
+     * Sets ONLY the default model (no auth change) — the Zen API key is shared across all Zen
+     * models, so switching the default model must not require re-entering the key (request 7).
+     */
+    fun writeModel(providerId: String, model: String) {
+        if (model.isBlank()) return
+        updateConfig { it.put("model", "$providerId/$model") }
+    }
+
+    /**
      * Points the agent's global config at a language instruction file (or removes it).
      * opencode reads `instructions` at startup, so this applies on the next agent (re)start.
      * The instruction also tells the model to follow the user's message language, which

@@ -139,6 +139,7 @@ fun ChatScreen(onBack: () -> Unit) {
         running?.let { OpencodeClient(it.port, it.password) }
     }
     val scope = rememberCoroutineScope()
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val view = androidx.compose.ui.platform.LocalView.current
     // Collapsing the IME on Android 8: the text field re-opens the keyboard as long as it holds
     // focus, and clearFocus() doesn't release it here. Moving focus to a tiny non-text focusable
@@ -168,6 +169,11 @@ fun ChatScreen(onBack: () -> Unit) {
     var sessionMenuOpen by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf(s.statusConnecting) }
     var busy by remember { mutableStateOf(false) }
+    // Running turn's poll coroutine (so Stop can cancel it) + "no progress for a while" flag (#1/#8).
+    var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var stuck by remember { mutableStateOf(false) }
+    // Files the agent touched/referenced this session — surfaced as a "Files (N)" chip (#4).
+    val touchedFiles = remember { mutableStateListOf<String>() }
     // Warm-open queue: a prompt sent (and/or "new session" tapped) while the agent is still
     // booting is held here and replayed by the connect effect once the server answers.
     var pending by remember { mutableStateOf<String?>(null) }
@@ -210,17 +216,26 @@ fun ChatScreen(onBack: () -> Unit) {
         return dir
     }
 
+    // Collect file references (.md/.txt) from a reply so the "Files (N)" chip can list them (#4).
+    fun trackFiles(text: String) {
+        MD_REF.findAll(text).forEach { m ->
+            val p = m.groupValues[1].ifEmpty { m.groupValues[2] }
+            if (p.isNotBlank() && touchedFiles.none { it == p }) touchedFiles.add(p)
+        }
+    }
+
     fun openSession(s: OpencodeClient.Session) {
         sessionId = s.id
         currentDir = ensureDir(s.directory)
         sessionMenuOpen = false
         pendingNew = false
-        messages.clear()
+        messages.clear(); touchedFiles.clear()
         val cl = client ?: return // picked from cache while booting — history loads on connect
         scope.launch {
             // load by session id — the session carries its own directory server-side
             runCatching { cl.getMessages(s.id) }.getOrDefault(emptyList()).forEach { m ->
                 messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+                if (m.role != "user") trackFiles(m.text)
             }
         }
     }
@@ -228,12 +243,12 @@ fun ChatScreen(onBack: () -> Unit) {
         sessionMenuOpen = false
         val cl = client ?: run {
             // Booting: remember the choice; the connect effect creates the session server-side.
-            pendingNew = true; sessionId = null; currentDir = "/projects"; messages.clear(); return
+            pendingNew = true; sessionId = null; currentDir = "/projects"; messages.clear(); touchedFiles.clear(); return
         }
         scope.launch {
             // No title → opencode auto-names the session from the conversation topic (request 7).
             val s = runCatching { cl.createSession(null, "/projects") }.getOrNull() ?: return@launch
-            sessions.add(0, s); sessionId = s.id; currentDir = "/projects"; messages.clear()
+            sessions.add(0, s); sessionId = s.id; currentDir = "/projects"; messages.clear(); touchedFiles.clear()
         }
     }
     fun refreshSessions() {
@@ -328,7 +343,35 @@ fun ChatScreen(onBack: () -> Unit) {
         }
     }
 
-    fun setAgentMsg(i: Int, text: String) { if (i in messages.indices) messages[i] = ChatMsg("agent", text) }
+    fun setAgentMsg(i: Int, text: String) {
+        if (i in messages.indices) messages[i] = ChatMsg("agent", text)
+        trackFiles(text)
+    }
+
+    // Stop the running turn: cancel the poll loop and tell the server to abort the agent (#1).
+    fun abortTurn() {
+        val sid = sessionId
+        val cl = client
+        turnJob?.cancel()
+        turnJob = null
+        busy = false
+        stuck = false
+        if (sid != null && cl != null) scope.launch { runCatching { cl.abortTurn(sid, currentDir) } }
+    }
+
+    // Delete a session and its history; switch away if it was the open one (#2).
+    fun deleteSession(sess: OpencodeClient.Session) {
+        val cl = client ?: return
+        scope.launch {
+            runCatching { cl.deleteSession(sess.id) }
+            sessions.remove(sess)
+            saveSessionCache(sessionCache, sessions.toList())
+            if (sessionId == sess.id) {
+                val next = sessions.firstOrNull()
+                if (next != null) openSession(next) else newSession()
+            }
+        }
+    }
 
     fun sendText(raw: String) {
         val text = raw.trim()
@@ -354,7 +397,9 @@ fun ChatScreen(onBack: () -> Unit) {
         val agentIdx = messages.size
         messages.add(ChatMsg("agent", "…")) // live placeholder; streamed text replaces it
         busy = true
-        scope.launch {
+        stuck = false
+        sentFiles.forEach { f -> if (touchedFiles.none { it == f.guestPath }) touchedFiles.add(f.guestPath) }
+        turnJob = scope.launch {
             // Async start → poll for progress. No long-held request, so complex/subagent research
             // can't hit a client timeout (request 1), and partial output streams in (request 1/stream).
             val started = runCatching {
@@ -363,12 +408,13 @@ fun ChatScreen(onBack: () -> Unit) {
             if (started.isFailure) {
                 setAgentMsg(agentIdx, "⚠️ ${started.exceptionOrNull()?.message}")
                 if (input.text.isBlank()) setInput(text) // restore prompt to resend/edit (request 3)
-                busy = false
+                busy = false; turnJob = null
                 return@launch
             }
             var lastText = ""
             var stable = 0
             var pinned = false
+            var lastChange = System.currentTimeMillis()
             val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
             while (System.currentTimeMillis() < deadline) {
                 kotlinx.coroutines.delay(2000)
@@ -378,14 +424,19 @@ fun ChatScreen(onBack: () -> Unit) {
                     // Pin the question to the top ONCE the answer exists, so the reply reads
                     // top-down (can't scroll there before there's content below it — request).
                     if (!pinned) { pinned = true; runCatching { listState.animateScrollToItem(questionIdx) } }
+                    if (turn.text != lastText) { lastChange = System.currentTimeMillis(); stuck = false }
                     stable = if (turn.text == lastText) stable + 1 else 0
                     lastText = turn.text
                 }
+                // No new output for ~2 min and not finished → flag "stuck" so the user can Stop (#8).
+                if (!turn.done && System.currentTimeMillis() - lastChange > 120_000) stuck = true
                 if (turn.done || (turn.hasAssistant && stable >= 4)) break
             }
+            stuck = false
             if (lastText.isBlank()) setAgentMsg(agentIdx, s.noReplyHint)
             pinQuestionIdx = questionIdx // effect pins it once busy clears + layout settles
             busy = false
+            turnJob = null
             // Request 7 fallback: opencode's own LLM auto-titling never fires on some providers
             // (free Zen), so placeholder-titled sessions get named after their first prompt.
             val title = sessions.firstOrNull { it.id == sid }?.title.orEmpty()
@@ -422,9 +473,10 @@ fun ChatScreen(onBack: () -> Unit) {
             pendingNew = false
             sessionId = sess.id
             currentDir = ensureDir(sess.directory)
-            messages.clear()
+            messages.clear(); touchedFiles.clear()
             cl.getMessages(sess.id).forEach { m ->
                 messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+                if (m.role != "user") trackFiles(m.text)
             }
             refreshModels() // capability-annotated catalog + removed-model fallback
             refreshCommands() // slash-command list for the + panel
@@ -454,6 +506,9 @@ fun ChatScreen(onBack: () -> Unit) {
                             DropdownMenuItem(
                                 text = { Text((if (current) "• " else "") + sess.title.ifBlank { s.untitled }) },
                                 onClick = { openSession(sess) },
+                                trailingIcon = { // delete this session (#2)
+                                    TextButton(onClick = { deleteSession(sess) }) { Text(s.deleteSession) }
+                                },
                             )
                         }
                     }
@@ -485,7 +540,7 @@ fun ChatScreen(onBack: () -> Unit) {
                             val dir = ensureDir(if (name.isBlank()) "/projects" else "/projects/$name")
                             val s = runCatching { cl.createSession(null, dir) }.getOrNull()
                                 ?: return@launch
-                            sessions.add(0, s); sessionId = s.id; currentDir = dir; messages.clear()
+                            sessions.add(0, s); sessionId = s.id; currentDir = dir; messages.clear(); touchedFiles.clear()
                         }
                     }
                 },
@@ -527,6 +582,18 @@ fun ChatScreen(onBack: () -> Unit) {
                         }
                     }
                 },
+                touchedFiles = touchedFiles,
+                onOpenFile = { openMd(it) },
+                onQuote = {
+                    // Insert the clipboard (whatever the user just Copy'd) as a > quotation;
+                    // repeat to stack multiple quotes before sending (#5/#6).
+                    val q = clipboard.getText()?.text?.trim()
+                    if (!q.isNullOrBlank()) {
+                        val quoted = q.lines().joinToString("\n") { "> $it" }
+                        val cur = input.text
+                        setInput((if (cur.isBlank()) "" else cur + "\n") + quoted + "\n")
+                    }
+                },
             )
         },
     ) { padding ->
@@ -545,10 +612,19 @@ fun ChatScreen(onBack: () -> Unit) {
                 MessageBubble(m, onOpenMd = { openMd(it) }, onUserTap = { setInput(it) })
             }
             if (busy) item {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     CircularProgressIndicator(Modifier.width(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(s.agentWorking, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        if (stuck) s.stuckWarning else s.agentWorking,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (stuck) MaterialTheme.colorScheme.error else Color.Unspecified,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { abortTurn() }) { Text(s.stopTurn) } // Stop the agent (#1)
                 }
             }
         }
@@ -617,6 +693,9 @@ private fun InputBar(
     onRemoveAttachment: (OpencodeClient.Attachment) -> Unit,
     commands: List<OpencodeClient.Command>,
     onRunCommand: (OpencodeClient.Command) -> Unit,
+    touchedFiles: List<String>,
+    onOpenFile: (String) -> Unit,
+    onQuote: () -> Unit,
 ) {
     val s = LocalStrings.current
     // Expand only when there is text to type — an empty field stays 1 line so it doesn't eat the
@@ -638,6 +717,8 @@ private fun InputBar(
                 TextButton(onClick = onAttachClick) { Text(s.attachFile) }
                 // Slash commands from the server.
                 if (commands.isNotEmpty()) CommandChip(commands, onRunCommand)
+                // Paste the last copied text into the prompt as a > quotation (#5/#6).
+                TextButton(onClick = onQuote) { Text(s.quoteButton) }
             }
             // Attachment chips (also visible when the panel is collapsed, so the user sees what
             // will be sent).
@@ -656,6 +737,11 @@ private fun InputBar(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
                     Spacer(Modifier.weight(1f))
+                    // "Files (N)" — files the agent touched this session (#4), between + and Send.
+                    if (touchedFiles.isNotEmpty()) {
+                        FilesChip(touchedFiles, onOpenFile)
+                        Spacer(Modifier.width(4.dp))
+                    }
                     FilledIconButton(onClick = onSend, enabled = sendEnabled) { Text("↑") }
                 }
             }
@@ -692,6 +778,24 @@ private fun FolderChip(folder: String, options: List<String>, onChange: (String)
             DropdownMenuItem(text = { Text(s.rootAllFiles) }, onClick = { onChange(""); open = false })
             options.forEach { name ->
                 DropdownMenuItem(text = { Text(name) }, onClick = { onChange(name); open = false })
+            }
+        }
+    }
+}
+
+/** "Files (N)" chip → dropdown of files the agent touched this session; tap to open one (#4). */
+@Composable
+private fun FilesChip(files: List<String>, onOpen: (String) -> Unit) {
+    val s = LocalStrings.current
+    var open by remember { mutableStateOf(false) }
+    androidx.compose.foundation.layout.Box {
+        TextButton(onClick = { open = true }) { Text(s.filesChip(files.size)) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            files.forEach { f ->
+                DropdownMenuItem(
+                    text = { Text(f.substringAfterLast('/')) },
+                    onClick = { open = false; onOpen(f) },
+                )
             }
         }
     }
@@ -799,7 +903,7 @@ private fun compactMarkdownTypography() = markdownTypography(
 
 // Group 1: a backticked path — may contain spaces (`/projects/hello world.md`). Group 2: a bare
 // path — no spaces (space boundaries are ambiguous outside backticks, so we don't guess).
-private val MD_REF = Regex("`([^`\\n]*?\\.md)`|(/?[\\w.\\-/А-Яа-яЁё]+\\.md)")
+private val MD_REF = Regex("`([^`\\n]*?\\.(?:md|txt))`|(/?[\\w.\\-/А-Яа-яЁё]+\\.(?:md|txt))")
 
 // A space in a markdown link destination `](…)` ends the URL, so the path must be encoded there
 // and decoded back in openMd. Encode % first / decode % last to avoid clobbering real %/( ) chars.
@@ -827,13 +931,16 @@ private fun AgentContent(text: String, onOpenMd: (String) -> Unit, modifier: Mod
             }
         }
     }
-    Column(modifier) {
-        for (seg in splitTables(text)) {
-            if (seg.isTable) {
-                ScrollableTable(seg.rows, onOpenMd)
-            } else if (seg.text.isNotBlank()) {
-                CompositionLocalProvider(LocalUriHandler provides handler) {
-                    Markdown(content = linkifyMd(seg.text), typography = compactMarkdownTypography())
+    // Selectable so the user can long-press → Copy any part, then paste it as a quote (#5/#6).
+    androidx.compose.foundation.text.selection.SelectionContainer {
+        Column(modifier) {
+            for (seg in splitTables(text)) {
+                if (seg.isTable) {
+                    ScrollableTable(seg.rows, onOpenMd)
+                } else if (seg.text.isNotBlank()) {
+                    CompositionLocalProvider(LocalUriHandler provides handler) {
+                        Markdown(content = linkifyMd(seg.text), typography = compactMarkdownTypography())
+                    }
                 }
             }
         }
@@ -897,7 +1004,7 @@ private fun ScrollableTable(rows: List<List<String>>, onOpenMd: (String) -> Unit
                 for (c in 0 until cols) {
                     val cell = row.getOrElse(c) { "" }.replace("**", "").replace("`", "").trim()
                     // Cell text is passed straight to openMd (not via markdown), so spaces are fine.
-                    val isMd = cell.endsWith(".md")
+                    val isMd = cell.endsWith(".md") || cell.endsWith(".txt")
                     Text(
                         text = cell,
                         modifier = Modifier

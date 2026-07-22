@@ -105,6 +105,15 @@ interface Strings {
     val discuss: String
     fun discussPrompt(fileName: String): String
     fun couldNotOpen(ref: String, lookedIn: String): String
+    // Stop / delete / quote / files / model-save (usage-feedback iteration)
+    val stopTurn: String
+    val deleteSession: String
+    fun filesChip(count: Int): String
+    val quoteButton: String
+    val stuckWarning: String
+    val saveModel: String
+    val saveModelHint: String
+    val modelSaved: String
 
     // Folder browser
     val chooseProjectFolder: String
@@ -210,6 +219,14 @@ object EnStrings : Strings {
     override fun discussPrompt(fileName: String) = "Read the file `$fileName` and let's discuss it: "
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Could not open `$ref`.*\n\nLooked in:\n$lookedIn"
+    override val stopTurn = "■ Stop"
+    override val deleteSession = "🗑"
+    override fun filesChip(count: Int) = "📄 Files ($count)"
+    override val quoteButton = "❝ Quote"
+    override val stuckWarning = "Still working — no response for a while. Stop?"
+    override val saveModel = "Save as default model"
+    override val saveModelHint = "Switching the default model doesn't require the API key."
+    override val modelSaved = "Model saved — restarting agent…"
 
     override val chooseProjectFolder = "Choose project folder"
     override val noSubfolders = "(no subfolders)"
@@ -313,6 +330,14 @@ object RuStrings : Strings {
     override fun discussPrompt(fileName: String) = "Прочитай файл `$fileName`, давай обсудим его: "
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Не удалось открыть `$ref`.*\n\nИскали в:\n$lookedIn"
+    override val stopTurn = "■ Стоп"
+    override val deleteSession = "🗑"
+    override fun filesChip(count: Int) = "📄 Файлы ($count)"
+    override val quoteButton = "❝ Цитата"
+    override val stuckWarning = "Всё ещё работает — ответа давно нет. Остановить?"
+    override val saveModel = "Сохранить как модель по умолчанию"
+    override val saveModelHint = "Смена модели по умолчанию не требует API-ключа."
+    override val modelSaved = "Модель сохранена — перезапуск агента…"
 
     override val chooseProjectFolder = "Выберите папку проекта"
     override val noSubfolders = "(нет подпапок)"
