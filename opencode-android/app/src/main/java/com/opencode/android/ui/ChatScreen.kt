@@ -356,6 +356,10 @@ fun ChatScreen(onBack: () -> Unit) {
         turnJob = null
         busy = false
         stuck = false
+        // If nothing streamed in yet, the live placeholder "…" would linger — label it instead.
+        // Partial text that did arrive is kept as-is.
+        val i = messages.indexOfLast { it.role == "agent" }
+        if (i >= 0 && messages[i].text == "…") messages[i] = ChatMsg("agent", s.turnStopped)
         if (sid != null && cl != null) scope.launch { runCatching { cl.abortTurn(sid, currentDir) } }
     }
 
@@ -652,7 +656,15 @@ fun ChatScreen(onBack: () -> Unit) {
                     Column(
                         Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp),
                     ) {
-                        AgentContent(content, { openMd(it) })
+                        if (name.endsWith(".txt", ignoreCase = true)) {
+                            // Plain text must stay verbatim — the markdown pipeline would merge
+                            // adjacent lines and turn leading dashes into bullets.
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text(content, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                            }
+                        } else {
+                            AgentContent(content, { openMd(it) })
+                        }
                     }
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -903,7 +915,9 @@ private fun compactMarkdownTypography() = markdownTypography(
 
 // Group 1: a backticked path — may contain spaces (`/projects/hello world.md`). Group 2: a bare
 // path — no spaces (space boundaries are ambiguous outside backticks, so we don't guess).
-private val MD_REF = Regex("`([^`\\n]*?\\.(?:md|txt))`|(/?[\\w.\\-/А-Яа-яЁё]+\\.(?:md|txt))")
+// Both alternatives require ≥1 char before the extension dot — a bare backticked `.txt`/`.md`
+// (the model talking about the extension itself) must not become a link or a tracked file.
+private val MD_REF = Regex("`([^`\\n]+?\\.(?:md|txt))`|(/?[\\w.\\-/А-Яа-яЁё]+\\.(?:md|txt))")
 
 // A space in a markdown link destination `](…)` ends the URL, so the path must be encoded there
 // and decoded back in openMd. Encode % first / decode % last to avoid clobbering real %/( ) chars.

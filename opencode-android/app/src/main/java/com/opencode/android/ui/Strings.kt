@@ -107,6 +107,7 @@ interface Strings {
     fun couldNotOpen(ref: String, lookedIn: String): String
     // Stop / delete / quote / files / model-save (usage-feedback iteration)
     val stopTurn: String
+    val turnStopped: String
     val deleteSession: String
     fun filesChip(count: Int): String
     val quoteButton: String
@@ -220,6 +221,7 @@ object EnStrings : Strings {
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Could not open `$ref`.*\n\nLooked in:\n$lookedIn"
     override val stopTurn = "■ Stop"
+    override val turnStopped = "⏹ Stopped."
     override val deleteSession = "🗑"
     override fun filesChip(count: Int) = "📄 Files ($count)"
     override val quoteButton = "❝ Quote"
@@ -331,6 +333,7 @@ object RuStrings : Strings {
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Не удалось открыть `$ref`.*\n\nИскали в:\n$lookedIn"
     override val stopTurn = "■ Стоп"
+    override val turnStopped = "⏹ Остановлено."
     override val deleteSession = "🗑"
     override fun filesChip(count: Int) = "📄 Файлы ($count)"
     override val quoteButton = "❝ Цитата"

@@ -115,6 +115,29 @@ Aimed at the Android-15 startup crash (friend can install a build but can't visi
   triggered on-device (Sony boots fine) but all data sources verified and it compiles.
 NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
 
+## Iteration 7.1 — full on-device verification + 3 fixes (2026-08-07) — DEVICE-TESTED ✓
+All 8 Iteration-7 items verified on the Sony over ADB (screenshots each step):
+- Stop mid-turn ✓ (server log confirms `error=Aborted` on the session); delete session ✓ incl.
+  deleting the CURRENT session mid-turn (clean switch-away); .txt link → viewer ✓; Files chip ✓
+  (populates from history, clears on session switch, tap→open); select→Copy→Quote ✓ incl. stacking
+  (blank line between quotes); model-only save ✓ (opencode.json updated+merged, agent restarts,
+  status "Модель сохранена — перезапуск агента…"); stuck warning ✓ — forced deterministically:
+  send turn → `adb shell svc wifi disable` (LLM stream freezes, localhost poll alive) → red
+  warning at ~2 min. Also reproduced organically when Zen's deepseek endpoint dropped the socket.
+Bugs found during the pass, FIXED and re-verified on device:
+- MD_REF matched a bare backticked `.txt`/`.md` (empty prefix) → phantom link + phantom entry in
+  Files chip. Group 1 now `+?` (needs ≥1 char before the extension dot).
+- .txt files rendered through the markdown pipeline in the viewer (dashes→bullets, lines merged).
+  Viewer now renders *.txt verbatim: SelectionContainer + monospace Text.
+- Aborted turn left the live "…" placeholder bubble. abortTurn now replaces a still-"…" bubble
+  with new string turnStopped ("⏹ Stopped." / "⏹ Остановлено."); partial text is kept as-is.
+Notes: input draft carries across session switch (left as-is, debatable); model dropdown says
+"start the agent to load the list" during the restart the save itself triggers (cosmetic);
+free-Zen upstream can drop mid-turn ("socket connection was closed unexpectedly") — opencode
+retries; stuck warning covers the user meanwhile. Test artifact: test-notes.txt left in
+OpenCodeProjects root (referenced by a kept session). Test sessions deleted.
+NEXT: user brings more feedback → UI refactor iteration.
+
 ## Iteration 7 — usage-feedback batch 2 (2026-07-13) — compiles + installed, NOT yet UI-verified
 Built + installed on the Sony (launches healthy, not blank). Each new control compile-clean but
 needs interactive on-device verification (scripted ADB nav was flaky; ran low on context):
