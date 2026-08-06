@@ -7,11 +7,14 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,7 +56,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -74,6 +80,31 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private data class ChatMsg(val role: String, val text: String)
+
+// Compose has no public API to read a SelectionContainer's selected text, but the text toolbar
+// is a supported seam: showMenu fires whenever a selection exists (carrying its copy action),
+// hide fires when it's cleared. Wrapping the platform toolbar lets the UI know "something is
+// selected" and quote it on demand, while the native COPY/SELECT ALL menu keeps working.
+private class SelectionReportingToolbar(
+    private val platform: TextToolbar,
+    private val onSelectionCopy: ((() -> Unit)?) -> Unit,
+) : TextToolbar {
+    override val status: TextToolbarStatus get() = platform.status
+    override fun hide() {
+        onSelectionCopy(null)
+        platform.hide()
+    }
+    override fun showMenu(
+        rect: androidx.compose.ui.geometry.Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+    ) {
+        onSelectionCopy(onCopyRequested)
+        platform.showMenu(rect, onCopyRequested, onPasteRequested, onCutRequested, onSelectAllRequested)
+    }
+}
 
 // Session list cache: lets the Sessions menu (and session pick) work during the ~30-40 s agent
 // boot, before the server can be asked. Refreshed on every successful listSessions.
@@ -165,6 +196,25 @@ fun ChatScreen(onBack: () -> Unit) {
     // the activity); TextFieldValue has a built-in Saver.
     var input by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     fun setInput(text: String) { input = TextFieldValue(text, TextRange(text.length)) }
+    // Live-selection state for quoting: non-null while text is selected in a reply / the viewer.
+    // The stored lambda is that selection's copy action (see SelectionReportingToolbar).
+    var chatSelCopy by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var viewerSelCopy by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val platformToolbar = LocalTextToolbar.current
+    val chatToolbar = remember(platformToolbar) { SelectionReportingToolbar(platformToolbar) { chatSelCopy = it } }
+    val viewerToolbar = remember(platformToolbar) { SelectionReportingToolbar(platformToolbar) { viewerSelCopy = it } }
+    // Quote the current selection into the input as `> …` lines (no manual Copy step): run the
+    // selection's copy action, then lift the text it produced from the clipboard.
+    fun quoteFromSelection(copySelection: (() -> Unit)?) {
+        copySelection?.invoke() ?: return
+        val q = clipboard.getText()?.text?.trim()
+        if (q.isNullOrBlank()) return
+        val quoted = q.lines().joinToString("\n") { "> $it" }
+        val cur = input.text
+        // Blank line before the new quote: consecutive quotes must stay separate markdown
+        // blockquotes instead of merging into one.
+        setInput((if (cur.isBlank()) "" else cur.trimEnd('\n') + "\n\n") + quoted + "\n")
+    }
     var sessionId by remember { mutableStateOf<String?>(null) }
     var sessionMenuOpen by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf(s.statusConnecting) }
@@ -588,16 +638,10 @@ fun ChatScreen(onBack: () -> Unit) {
                 },
                 touchedFiles = touchedFiles,
                 onOpenFile = { openMd(it) },
-                onQuote = {
-                    // Insert the clipboard (whatever the user just Copy'd) as a > quotation;
-                    // repeat to stack multiple quotes before sending (#5/#6).
-                    val q = clipboard.getText()?.text?.trim()
-                    if (!q.isNullOrBlank()) {
-                        val quoted = q.lines().joinToString("\n") { "> $it" }
-                        val cur = input.text
-                        setInput((if (cur.isBlank()) "" else cur + "\n") + quoted + "\n")
-                    }
-                },
+                // Quote button appears only while text is selected in a reply; it quotes that
+                // selection directly — no manual Copy step.
+                selectionActive = chatSelCopy != null,
+                onQuote = { quoteFromSelection(chatSelCopy) },
             )
         },
     ) { padding ->
@@ -606,6 +650,9 @@ fun ChatScreen(onBack: () -> Unit) {
         androidx.compose.foundation.layout.Box(
             Modifier.size(1.dp).focusRequester(focusSink).focusable(),
         )
+        // Scoped to the message list only — the input field keeps the stock toolbar, so selecting
+        // your own draft doesn't offer to quote it back into itself.
+        CompositionLocalProvider(LocalTextToolbar provides chatToolbar) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -632,6 +679,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 }
             }
         }
+        }
     }
 
     // Attach-file picker (project root only — the guest can only read files under the bind).
@@ -653,23 +701,37 @@ fun ChatScreen(onBack: () -> Unit) {
         ) {
             Surface(Modifier.fillMaxSize().padding(10.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
                 Column {
+                    // The dialog can vanish without the toolbar's hide() ever firing — don't let
+                    // a stale selection keep the quote affordance alive after close.
+                    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { viewerSelCopy = null } }
                     Column(
                         Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp),
                     ) {
-                        if (name.endsWith(".txt", ignoreCase = true)) {
-                            // Plain text must stay verbatim — the markdown pipeline would merge
-                            // adjacent lines and turn leading dashes into bullets.
-                            androidx.compose.foundation.text.selection.SelectionContainer {
-                                Text(content, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                        CompositionLocalProvider(LocalTextToolbar provides viewerToolbar) {
+                            if (name.endsWith(".txt", ignoreCase = true)) {
+                                // Plain text must stay verbatim — the markdown pipeline would merge
+                                // adjacent lines and turn leading dashes into bullets.
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text(content, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                }
+                            } else {
+                                AgentContent(content, { openMd(it) })
                             }
-                        } else {
-                            AgentContent(content, { openMd(it) })
                         }
                     }
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { viewer = null }) { Text(s.closeViewer) }
-                        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                        // While text is selected in the file, the filename gives way to Quote —
+                        // the quoted lines land in the chat input behind the overlay.
+                        if (viewerSelCopy != null) {
+                            TextButton(
+                                onClick = { quoteFromSelection(viewerSelCopy) },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(s.quoteButton) }
+                        } else {
+                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                        }
                         // Discuss → fresh session pre-loaded to talk about this file (request 6.2)
                         TextButton(onClick = {
                             val n = name; viewer = null; newSession()
@@ -682,6 +744,7 @@ fun ChatScreen(onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class) // FlowRow
 @Composable
 private fun InputBar(
     input: TextFieldValue,
@@ -707,6 +770,7 @@ private fun InputBar(
     onRunCommand: (OpencodeClient.Command) -> Unit,
     touchedFiles: List<String>,
     onOpenFile: (String) -> Unit,
+    selectionActive: Boolean,
     onQuote: () -> Unit,
 ) {
     val s = LocalStrings.current
@@ -719,18 +783,30 @@ private fun InputBar(
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
             if (panelOpen) {
-                FolderChip(folder, folderOptions, onFolderChange)
-                ModelChip(model, modelOptions, onModelChange, onModelMenuOpen)
-                // Effort/reasoning variant — only for models that expose variants.
-                if (variantOptions.isNotEmpty()) {
-                    VariantChip(variant, variantOptions, onVariantChange)
+                // Small screens: with the keyboard up, a one-chip-per-row panel pushed the text
+                // field completely off-screen. Chips now wrap into as many columns as fit, and
+                // the whole panel is height-capped + scrollable as a safety net.
+                FlowRow(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 180.dp)
+                        .verticalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
+                ) {
+                    // Narrow chips first so they pair up on one row; the wide model chip gets
+                    // its own row. (Folder+Effort | Model | Attach+Commands on a 360dp screen.)
+                    FolderChip(folder, folderOptions, onFolderChange)
+                    // Effort/reasoning variant — only for models that expose variants.
+                    if (variantOptions.isNotEmpty()) {
+                        VariantChip(variant, variantOptions, onVariantChange)
+                    }
+                    ModelChip(model, modelOptions, onModelChange, onModelMenuOpen)
+                    // Attach a file (from the project folder) — inserted as a file part on send.
+                    TextButton(onClick = onAttachClick) { Text(s.attachFile) }
+                    // Slash commands from the server.
+                    if (commands.isNotEmpty()) CommandChip(commands, onRunCommand)
                 }
-                // Attach a file (from the project folder) — inserted as a file part on send.
-                TextButton(onClick = onAttachClick) { Text(s.attachFile) }
-                // Slash commands from the server.
-                if (commands.isNotEmpty()) CommandChip(commands, onRunCommand)
-                // Paste the last copied text into the prompt as a > quotation (#5/#6).
-                TextButton(onClick = onQuote) { Text(s.quoteButton) }
             }
             // Attachment chips (also visible when the panel is collapsed, so the user sees what
             // will be sent).
@@ -748,6 +824,11 @@ private fun InputBar(
             if (expanded) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                    // Quote the selected reply text — shown only while a selection exists,
+                    // between + and Files per spec.
+                    if (selectionActive) {
+                        TextButton(onClick = onQuote) { Text(s.quoteButton) }
+                    }
                     Spacer(Modifier.weight(1f))
                     // "Files (N)" — files the agent touched this session (#4), between + and Send.
                     if (touchedFiles.isNotEmpty()) {
@@ -762,7 +843,13 @@ private fun InputBar(
             // closes) and cursor (typed text lands at position 0 → "elloH").
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                 if (!expanded) {
-                    TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                    // With a selection active and nothing typed yet, + becomes > (quote) — the
+                    // panel is reachable again the moment the selection clears.
+                    if (selectionActive && !panelOpen) {
+                        TextButton(onClick = onQuote) { Text(">") }
+                    } else {
+                        TextButton(onClick = onTogglePanel) { Text(if (panelOpen) "×" else "+") }
+                    }
                 }
                 OutlinedTextField(
                     value = input,
@@ -782,7 +869,7 @@ private fun InputBar(
 private fun FolderChip(folder: String, options: List<String>, onChange: (String) -> Unit) {
     val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(s.folderChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
         TextButton(onClick = { open = true }) { Text("$folder ▾") }
@@ -818,7 +905,7 @@ private fun FilesChip(files: List<String>, onOpen: (String) -> Unit) {
 private fun VariantChip(variant: String?, options: List<String>, onChange: (String?) -> Unit) {
     val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(s.effortChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
         TextButton(onClick = { open = true }) { Text((variant ?: s.defaultModel) + " ▾") }
@@ -836,7 +923,7 @@ private fun VariantChip(variant: String?, options: List<String>, onChange: (Stri
 private fun CommandChip(commands: List<OpencodeClient.Command>, onRun: (OpencodeClient.Command) -> Unit) {
     val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
         TextButton(onClick = { open = true }) { Text(s.commandsLabel) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             commands.forEach { c ->
@@ -866,7 +953,7 @@ private fun ModelChip(
 ) {
     val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(s.modelChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
         TextButton(onClick = {

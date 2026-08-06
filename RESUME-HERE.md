@@ -115,6 +115,26 @@ Aimed at the Android-15 startup crash (friend can install a build but can't visi
   triggered on-device (Sony boots fine) but all data sources verified and it compiles.
 NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
 
+## Iteration 8 — selection-driven quoting + compact panel (2026-08-07) — ACCEPTED, tagged v0.4.0-beta
+Quoting redesigned around the LIVE selection (user-accepted on device; versionName 0.4.0, code 2):
+- Mechanism: Compose exposes no API to read a SelectionContainer's selection, so
+  SelectionReportingToolbar wraps the platform TextToolbar — showMenu = "selection exists"
+  (captures that selection's copy action), hide = cleared. Native COPY/SELECT ALL untouched.
+  Quote = invoke captured copy action + read clipboard. Two instances: chat list + viewer
+  (scoped via CompositionLocalProvider so the input field's own toolbar is stock).
+- UX: input EMPTY + selection → collapsed '+' becomes '>' (tap = quote, '+' returns when
+  selection clears). Input HAS text + selection → '❝ Цитата' appears between + and Файлы (tap =
+  append). Viewer selection → bottom-bar filename swaps to '❝ Цитата' (quote lands in chat input
+  behind the overlay; viewer stays open for multi-quoting). Old clipboard-quote removed from the
+  + panel. Multi-line selections quote per-line; stacked quotes separated by a blank line
+  (separate markdown blockquotes). Verified on-device: tapping the quote buttons does NOT drop
+  the selection on Android 8.
+- '+' panel no longer buries the text field under the keyboard on small screens: chips wrap via
+  FlowRow (narrow ones share a row), chip padding horizontal-only, panel height-capped 180dp +
+  verticalScroll fallback. Order: Папка, Усилие, Модель, Прикрепить, /команды.
+- Known nits (fine per user): Папка+Усилие don't pair on 360dp RU because "(по умолчанию)" is
+  wide; input draft still carries across session switch.
+
 ## Iteration 7.1 — full on-device verification + 3 fixes (2026-08-07) — DEVICE-TESTED ✓
 All 8 Iteration-7 items verified on the Sony over ADB (screenshots each step):
 - Stop mid-turn ✓ (server log confirms `error=Aborted` on the session); delete session ✓ incl.
