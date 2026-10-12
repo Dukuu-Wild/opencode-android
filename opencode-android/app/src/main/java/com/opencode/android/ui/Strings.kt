@@ -95,18 +95,26 @@ interface Strings {
     val rootAllFiles: String
     val modelChipLabel: String
     val defaultModel: String
+    val modelsRecheck: String
     val effortChipLabel: String
     val attachFile: String
     val commandsLabel: String
     val chooseFile: String
     val agentWorking: String
     val noReplyHint: String
+    /** A turn the server ended with an error: the model/provider's own reason. */
+    fun turnError(reason: String): String
+    /** Server is auto-retrying a failing model call. */
+    fun turnRetrying(attempt: Int, reason: String): String
     val closeViewer: String
     val discuss: String
     fun discussPrompt(fileName: String): String
     fun couldNotOpen(ref: String, lookedIn: String): String
     // Stop / delete / quote / files / model-save (usage-feedback iteration)
     val stopTurn: String
+    val leaveBusyTitle: String
+    val leaveBusyText: String
+    val leaveKeepRunning: String
     val turnStopped: String
     val deleteSession: String
     fun filesChip(count: Int): String
@@ -209,18 +217,24 @@ object EnStrings : Strings {
     override val rootAllFiles = "(root — all files)"
     override val modelChipLabel = "Model:"
     override val defaultModel = "(default)"
+    override val modelsRecheck = "🔄 Check which models work"
     override val effortChipLabel = "Effort:"
     override val attachFile = "📎 Attach file"
     override val commandsLabel = "/ commands"
     override val chooseFile = "Choose a file"
     override val agentWorking = "Agent is working…"
     override val noReplyHint = "(no reply — the turn may have failed; tap your message to resend)"
+    override fun turnError(reason: String) = "⚠️ Model error: $reason\n(pick another model or tap your message to resend)"
+    override fun turnRetrying(attempt: Int, reason: String) = "Retry #$attempt — $reason"
     override val closeViewer = "✕ Close"
     override val discuss = "Discuss ▸"
     override fun discussPrompt(fileName: String) = "Read the file `$fileName` and let's discuss it: "
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Could not open `$ref`.*\n\nLooked in:\n$lookedIn"
     override val stopTurn = "■ Stop"
+    override val leaveBusyTitle = "The agent is still working"
+    override val leaveBusyText = "Keep it running in the background? The answer keeps being prepared while the agent is running — come back to the chat to see it."
+    override val leaveKeepRunning = "Keep in background"
     override val turnStopped = "⏹ Stopped."
     override val deleteSession = "🗑"
     override fun filesChip(count: Int) = "📄 Files ($count)"
@@ -321,18 +335,24 @@ object RuStrings : Strings {
     override val rootAllFiles = "(корень — все файлы)"
     override val modelChipLabel = "Модель:"
     override val defaultModel = "(по умолчанию)"
+    override val modelsRecheck = "🔄 Проверить, какие модели работают"
     override val effortChipLabel = "Усилие:"
     override val attachFile = "📎 Прикрепить файл"
     override val commandsLabel = "/ команды"
     override val chooseFile = "Выберите файл"
     override val agentWorking = "Агент работает…"
     override val noReplyHint = "(нет ответа — ход мог завершиться ошибкой; нажмите на своё сообщение, чтобы отправить его снова)"
+    override fun turnError(reason: String) = "⚠️ Ошибка модели: $reason\n(выберите другую модель или нажмите на своё сообщение, чтобы отправить снова)"
+    override fun turnRetrying(attempt: Int, reason: String) = "Повтор #$attempt — $reason"
     override val closeViewer = "✕ Закрыть"
     override val discuss = "Обсудить ▸"
     override fun discussPrompt(fileName: String) = "Прочитай файл `$fileName`, давай обсудим его: "
     override fun couldNotOpen(ref: String, lookedIn: String) =
         "*Не удалось открыть `$ref`.*\n\nИскали в:\n$lookedIn"
     override val stopTurn = "■ Стоп"
+    override val leaveBusyTitle = "Агент ещё работает"
+    override val leaveBusyText = "Оставить его работать в фоне? Ответ продолжит готовиться, пока агент запущен, — вернитесь в чат, чтобы его увидеть."
+    override val leaveKeepRunning = "Оставить в фоне"
     override val turnStopped = "⏹ Остановлено."
     override val deleteSession = "🗑"
     override fun filesChip(count: Int) = "📄 Файлы ($count)"

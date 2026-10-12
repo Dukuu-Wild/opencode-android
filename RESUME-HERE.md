@@ -12,7 +12,7 @@ agent reads/edits real files on device storage. Live LLM turns confirmed via fre
 model `big-pickle`.
 
 ### Done & verified
-- Runtime (proot green-green-avk static + Alpine rootfs w/ opencode 1.17.17, git, libstdc++/libgcc).
+- Runtime (proot green-green-avk static + Alpine rootfs w/ opencode 1.19.0 (was 1.17.17 until v0.5.0), git, libstdc++/libgcc).
 - Wizard (storage → folder → provider: Zen default + BYO key), Settings (change provider/model live).
 - Foreground service (`specialUse`), clean Stop→Start (kills lingering guest, waits for port free).
 - Chat: history load, session list/new/switch, markdown rendering, **content-aware wrapping tables
@@ -114,6 +114,48 @@ Aimed at the Android-15 startup crash (friend can install a build but can't visi
 - Sony regression: still boots to Active with -k + debug flags. Failure-screen UI not visually
   triggered on-device (Sony boots fine) but all data sources verified and it compiles.
 NEXT: send this build to the friend; his Retry → Copy diagnostics gives the real error + device facts.
+
+## Iteration 10 — Zen version gate fix, real errors, model health, background turns (2026-10-12) — v0.5.0 (versionCode 5), Sony-tested ✓
+Trigger: from ~2026-10-11 Zen answered EVERY free model with `OpenCode 1.18.0 or newer is required to use the free tier`
+(seen only in `adb logcat -s ProotRuntime`; the chat showed the generic no-reply placeholder).
+- opencode 1.17.17 → **1.19.0** (still Bun 1.3.14 — no automatic Xiaomi/A15 fix). rootfs.tgz repacked with only
+  `./usr/local/bin/opencode` swapped (other 1268 entries byte-identical); copy at `local-assets/rootfs-oc1.19.0.tar.gz`
+  (old one = `local-assets/rootfs.tar.gz`). `ci/build-rootfs.sh` default OC_VERSION=1.19.0.
+- RootfsInstaller bundledVersion "2": an older marker ⇒ **in-place upgrade** (extract over the tree, skip existing
+  `root/` entries, write-then-rename files) — auth.json / config / opencode.db survive. Verified: no /root file lost, ~20 s.
+- Chat shows the server's reason (`info.error.data.message`) live and in history; `GET /session/status` type `retry` ⇒
+  busy row "Повтор #N — reason". A question with no reply in history (e.g. stopped mid-retry leaves NO assistant msg) gets the no-reply hint.
+- `engine/ModelHealth.kt`: once per process, probes every FREE model with a tiny prompt in a throwaway session
+  (title prefix `model check: `, hidden from the session list, deleted after); first retry status = fail fast. ~65 s for 11 models.
+  Picker shows ✅/❌ + reason and a re-check item.
+- Leaving chat mid-turn (system Back or ←): dialog keep-in-background / Stop / Cancel. Re-entering chat resumes an in-flight
+  turn via `/session/status` (busy row, live text, Stop). Stop's abort call runs on a detached scope (navigation cancels the UI scope).
+- 2026-10-12 free-model status: OK big-pickle, space-bunny-free, mimo-v2.6-flash-free, longcat-2.5-preview-free; FAIL ling-3.1,
+  nemotron-3.5/3-ultra, step-5 (Endpoint is unavailable), ling-3.0 (Model is unavailable), exo-free (deprecated), muse-spark (not in your country).
+- Known: title generation uses paid `gpt-5.4-nano` → "Insufficient account funds" (harmless; our rename fallback names sessions).
+  Reopening chat resets the picked model to the config default.
+APK: `local-assets/dist/opencode-android-v0.5.0-beta.apk` + `...-RELEASE-NOTES.md`; installed on the Sony.
+
+## Iteration 9 — internal guest cwd experiment for the Xiaomi/Android 15-16 crash (2026-09-14) — NOT device-tested
+Root-cause reframing (details in Claude memory `pending-android15-startup-debug.md`): the failure line
+`error: An unknown error occurred (Unexpected)` is Bun's own root-error printer (crash_handler.zig
+`handleRootError`, `error.Unexpected` = a syscall errno Zig std did not enumerate), NOT opencode's JS —
+it fires in Bun's pre-JS startup, which is why no opencode log line ever appears. Known Bun 1.3.x class:
+Zig-std `statx`/`getcwd` without fallback (Bun #18913/#18036/#18746; fixed in Bun 1.4, but opencode
+1.18.31 still ships Bun 1.3.14). Network/DNS and JIT theories are dead.
+Experiment shipped as v0.4.1 (versionCode 3), APK `local-assets/dist/opencode-android-v0.4.1-beta-cwd.apk`:
+- proot `-w` now points at an EMPTY app-private dir inside the rootfs (`/var/lib/opencode-cwd`,
+  `ProotRuntime.GUEST_CWD`, created before launch) instead of the FUSE-backed `/projects`. The bind
+  `-b <root>:/projects` is unchanged, so folder selection / per-session subfolders work exactly as before;
+  the only thing that moved is the process cwd Bun probes at startup (getcwd, .env, bunfig.toml).
+- Because the cwd no longer IS the project root, OpencodeClient now passes `?directory=/projects`
+  explicitly on `/session`, `/config/providers`, `/command`, and ChatScreen's fallback createSession.
+- Diagnostics bundle gained `proot exit: code N after Ns` / `proot still running after Ns` (both normal
+  and deep-trace paths) + `guest cwd: … (attempts: N)` — a timed-out deep trace no longer reads like a crash.
+Caveat: on the first friend's phone (07-13 on-wire) an INTERNAL project folder still failed, just later
+(after config load) — so this build may only move the failure. If it still fails: tap "Повтор с
+трассировкой" on THIS build; the last syscalls before `write(2, "…error…")` name the culprit.
+Sony regression NOT run (no device attached at build time) — run it before handing this build around widely.
 
 ## Iteration 8 — selection-driven quoting + compact panel (2026-08-07) — ACCEPTED, tagged v0.4.0-beta
 Quoting redesigned around the LIVE selection (user-accepted on device; versionName 0.4.0, code 2):

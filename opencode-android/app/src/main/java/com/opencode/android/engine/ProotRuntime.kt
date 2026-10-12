@@ -53,6 +53,12 @@ class ProotRuntime(private val context: Context) {
         // Clear stale proot temp state — leftovers from a crashed run caused opencode to
         // abort (SIGABRT) on the next start (observed on-device 2026-07-09).
         val tmpDir = File(context.cacheDir, "proot-tmp").apply { deleteRecursively(); mkdirs() }
+        // The guest's working directory lives INSIDE the rootfs (app-private storage), never on
+        // /storage. Bun's pre-JS startup (getcwd, .env/bunfig probing) runs against the cwd, and on
+        // Android 11+ the project root is FUSE-backed; an odd errno there surfaces as Bun's fatal
+        // "An unknown error occurred (Unexpected)" before opencode's JS ever runs (v0.4.1 experiment).
+        // Sessions always pass ?directory=/projects/..., so serve never needs the FUSE dir as cwd.
+        File(rootfs, GUEST_CWD.trimStart('/')).mkdirs()
 
         val prootArgs = listOf(
             proot.absolutePath,
@@ -75,7 +81,7 @@ class ProotRuntime(private val context: Context) {
             // Bind the curated ROOT folder → /projects. Session subfolders live under it and
             // are reachable live (no restart), selected per-session via the API's ?directory=.
             "-b", "$hostWorkdir:/projects",
-            "-w", "/projects",
+            "-w", GUEST_CWD,
             "--kill-on-exit",
             "/usr/local/bin/opencode", "serve",
             "--port", port.toString(),
@@ -267,6 +273,8 @@ class ProotRuntime(private val context: Context) {
         private const val LOG_LINES = 400
         private const val VERBOSE_LOG_LINES = 20000 // deep-trace ring: keep the syscalls before a crash
         const val DEFAULT_PORT = 4096
+        /** Empty app-private dir used as the guest process cwd (see startServer). */
+        const val GUEST_CWD = "/var/lib/opencode-cwd"
         // Pre-io_uring (kernel 5.1) release reported to the guest via proot -k. Below every
         // target's real kernel so no software attempts a feature the real kernel lacks.
         private const val FAKE_KERNEL_RELEASE = "4.4.0"

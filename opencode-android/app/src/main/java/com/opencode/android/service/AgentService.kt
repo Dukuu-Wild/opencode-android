@@ -72,17 +72,22 @@ class AgentService : LifecycleService() {
             // the failed-syscall trace. Never awaits readiness — on the target it crashes.
             lifecycleScope.launch {
                 val password = generatePassword()
+                val t0 = System.currentTimeMillis()
                 val process = runtime.startServer(workdir, port, password, verbose = true)
-                val deadline = System.currentTimeMillis() + DEEP_TRACE_TIMEOUT_MS
+                val deadline = t0 + DEEP_TRACE_TIMEOUT_MS
                 while (process.isAlive && System.currentTimeMillis() < deadline) {
                     kotlinx.coroutines.delay(1000)
                 }
+                // Say whether the trace ends in a real exit or a still-running process, otherwise
+                // a timed-out trace tail reads like a crash site.
+                val outcome = processOutcome(process, t0)
                 // Ensure proot is dead so the shell's grep|tail pipe hits EOF and flushes the
                 // trace file, then give it a moment before parsing.
                 runtime.stop()
                 kotlinx.coroutines.delay(800)
                 val diag = buildList {
                     addAll(runtime.deviceDiagnostics())
+                    add(outcome)
                     add("── opencode log ──")
                     val guest = runtime.guestOpencodeLogTail(30)
                     if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
@@ -99,14 +104,17 @@ class AgentService : LifecycleService() {
             var up = false
             var attempt = 0
             var password = ""
+            var outcome = ""
             val maxAttempts = MAX_START_ATTEMPTS
             while (!up && attempt < maxAttempts) {
                 attempt++
                 if (runtime.isRunning) runtime.stop()
                 password = generatePassword()
+                val t0 = System.currentTimeMillis()
                 val process = runtime.startServer(workdir, port, password)
                 val client = OpencodeClient(port, password)
                 up = client.awaitReady { process.isAlive }
+                outcome = processOutcome(process, t0)
                 if (!up && attempt < maxAttempts) {
                     android.util.Log.w("AgentService", "start attempt $attempt failed (likely Bun SIGILL); retrying")
                     runtime.stop()
@@ -121,6 +129,8 @@ class AgentService : LifecycleService() {
                 // mode, lead with the filtered failed-syscall lines — the likely culprit.
                 val diag = buildList {
                     addAll(runtime.deviceDiagnostics())
+                    add("guest cwd: ${ProotRuntime.GUEST_CWD} (attempts: $attempt)")
+                    add(outcome)
                     add("── opencode log ──")
                     val guest = runtime.guestOpencodeLogTail(60)
                     if (guest.isEmpty()) add("(no guest log file written)") else addAll(guest)
@@ -131,6 +141,13 @@ class AgentService : LifecycleService() {
                 AgentState.Failed(diag)
             }
         }
+    }
+
+    /** "proot exit: code N after Ns" or "proot still running after Ns" for the diagnostics bundle. */
+    private fun processOutcome(process: Process, startedAt: Long): String {
+        val secs = (System.currentTimeMillis() - startedAt) / 1000
+        return if (process.isAlive) "proot still running after ${secs}s (not a crash — timed out)"
+        else "proot exit: code ${runCatching { process.exitValue() }.getOrDefault(-1)} after ${secs}s"
     }
 
     private fun stopAgent() {

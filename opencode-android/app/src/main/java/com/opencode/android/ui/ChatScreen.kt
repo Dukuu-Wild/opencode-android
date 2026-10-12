@@ -25,6 +25,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -72,6 +74,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownTypography
+import com.opencode.android.engine.ModelHealth
 import com.opencode.android.engine.OpencodeClient
 import com.opencode.android.onboarding.OnboardingState
 import com.opencode.android.service.AgentService
@@ -222,6 +225,8 @@ fun ChatScreen(onBack: () -> Unit) {
     // Running turn's poll coroutine (so Stop can cancel it) + "no progress for a while" flag (#1/#8).
     var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var stuck by remember { mutableStateOf(false) }
+    // Server-side auto-retry of a failing model call ("Retry #N — reason"), shown in the busy row.
+    var retryNote by remember { mutableStateOf<String?>(null) }
     // Files the agent touched/referenced this session — surfaced as a "Files (N)" chip (#4).
     val touchedFiles = remember { mutableStateListOf<String>() }
     // Warm-open queue: a prompt sent (and/or "new session" tapped) while the agent is still
@@ -254,6 +259,10 @@ fun ChatScreen(onBack: () -> Unit) {
         }.getOrDefault(emptyList())
     }
     val listState = rememberLazyListState()
+    // Question to pin to the top once its turn finishes (see the LaunchedEffect further down).
+    var pinQuestionIdx by remember { mutableStateOf(-1) }
+    // "Agent still working — keep in background / stop?" when leaving mid-turn.
+    var confirmLeave by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
 
     // A session's home directory is fixed server-side at creation; opencode calls realPath() on
@@ -267,10 +276,88 @@ fun ChatScreen(onBack: () -> Unit) {
     }
 
     // Collect file references (.md/.txt) from a reply so the "Files (N)" chip can list them (#4).
+    // The server's own reason instead of a generic placeholder (Stop → "Stopped").
+    fun errorText(e: OpencodeClient.TurnError): String =
+        if (e.aborted) s.turnStopped else s.turnError(e.message)
+
+    // Declared up here: openSession's parameter shadows the strings object `s`.
+    fun noReplyMsg() = ChatMsg("agent", s.noReplyHint)
+
+    fun historyText(m: OpencodeClient.Msg): String =
+        if (m.text.isEmpty() && m.error != null) errorText(m.error) else m.text
+
     fun trackFiles(text: String) {
         MD_REF.findAll(text).forEach { m ->
             val p = m.groupValues[1].ifEmpty { m.groupValues[2] }
             if (p.isNotBlank() && touchedFiles.none { it == p }) touchedFiles.add(p)
+        }
+    }
+
+    fun setAgentMsg(i: Int, text: String) {
+        if (i in messages.indices) messages[i] = ChatMsg("agent", text)
+        trackFiles(text)
+    }
+
+    /**
+     * Polls a running turn until it finishes, streaming text into messages[agentIdx], then shows
+     * the server's error (or the no-reply hint) if nothing arrived. Returns the final text.
+     */
+    suspend fun pollTurn(cl: OpencodeClient, sid: String, agentIdx: Int, questionIdx: Int): String {
+        var lastText = ""
+        var lastError: OpencodeClient.TurnError? = null
+        var stable = 0
+        var pinned = false
+        var lastChange = System.currentTimeMillis()
+        val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
+        while (System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(2000)
+            val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
+            lastError = turn.error
+            retryNote = runCatching { cl.retryStatus(sid, currentDir) }.getOrNull()
+                ?.let { s.turnRetrying(it.attempt, it.message) }
+            if (turn.hasAssistant && turn.text.isNotEmpty()) {
+                setAgentMsg(agentIdx, turn.text)
+                // Pin the question to the top ONCE the answer exists, so the reply reads
+                // top-down (can't scroll there before there's content below it — request).
+                if (!pinned) { pinned = true; runCatching { listState.animateScrollToItem(questionIdx) } }
+                if (turn.text != lastText) { lastChange = System.currentTimeMillis(); stuck = false }
+                stable = if (turn.text == lastText) stable + 1 else 0
+                lastText = turn.text
+            }
+            // No new output for ~2 min and not finished → flag "stuck" so the user can Stop (#8).
+            if (!turn.done && System.currentTimeMillis() - lastChange > 120_000) stuck = true
+            if (turn.done || (turn.hasAssistant && stable >= 4)) break
+        }
+        stuck = false
+        retryNote = null
+        if (lastText.isBlank()) setAgentMsg(agentIdx, lastError?.let(::errorText) ?: s.noReplyHint)
+        pinQuestionIdx = questionIdx // effect pins it once busy clears + layout settles
+        busy = false
+        turnJob = null
+        return lastText
+    }
+
+    // Turns run server-side, so one started before the user left the chat is still going when
+    // they come back — pick it up again (busy row, live text, Stop) instead of a stale history.
+    fun resumeIfRunning(cl: OpencodeClient, sid: String) {
+        if (busy) return
+        turnJob = scope.launch {
+            val inFlight = runCatching { cl.isBusy(sid, currentDir) }.getOrDefault(false)
+            if (sessionId != sid || busy) return@launch
+            if (!inFlight) {
+                // Same gap at the very end: the last question has no reply and nothing is running.
+                if (messages.lastOrNull()?.role == "you") messages.add(noReplyMsg())
+                return@launch
+            }
+            // History ends with the in-flight question, plus its partial reply if any text arrived.
+            val agentIdx = messages.lastIndex.takeIf { it >= 0 && messages[it].role == "agent" }
+                ?: messages.size.also { messages.add(ChatMsg("agent", "…")) }
+            busy = true
+            stuck = false
+            // The history auto-scroll skips while busy — bring the live turn + busy row into view.
+            kotlinx.coroutines.delay(100)
+            runCatching { listState.animateScrollToItem(messages.size) }
+            pollTurn(cl, sid, agentIdx, (agentIdx - 1).coerceAtLeast(0))
         }
     }
 
@@ -284,9 +371,13 @@ fun ChatScreen(onBack: () -> Unit) {
         scope.launch {
             // load by session id — the session carries its own directory server-side
             runCatching { cl.getMessages(s.id) }.getOrDefault(emptyList()).forEach { m ->
-                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+                // A question followed by another question lost its reply (e.g. stopped mid-retry,
+                // which leaves no assistant message) — say so instead of a silent gap.
+                if (m.role == "user" && messages.lastOrNull()?.role == "you") messages.add(noReplyMsg())
+                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", historyText(m)))
                 if (m.role != "user") trackFiles(m.text)
             }
+            resumeIfRunning(cl, s.id)
         }
     }
     fun newSession() {
@@ -318,6 +409,8 @@ fun ChatScreen(onBack: () -> Unit) {
             val pm = runCatching { cl.listModels(running?.providerId.orEmpty()) }.getOrNull()
                 ?: return@launch
             modelOptions = pm.models
+            // Background probe of which free models answer right now (once per app run).
+            ModelHealth.checkOnce(cl, running?.providerId.orEmpty(), pm.models)
             if (pm.models.isNotEmpty() && pm.models.none { it.id == model }) {
                 val fallback = pm.default ?: pm.models.first().id
                 status = s.modelGone(model, fallback)
@@ -384,18 +477,12 @@ fun ChatScreen(onBack: () -> Unit) {
     // When a turn finishes, pin its question to the top so the whole answer reads top-down. Done
     // in an effect (not the network coroutine) so it runs after the final layout settles —
     // scrolling mid-layout from the coroutine didn't land reliably.
-    var pinQuestionIdx by remember { mutableStateOf(-1) }
     LaunchedEffect(busy, pinQuestionIdx) {
         if (!busy && pinQuestionIdx >= 0) {
             kotlinx.coroutines.delay(50)
             runCatching { listState.animateScrollToItem(pinQuestionIdx) }
             pinQuestionIdx = -1
         }
-    }
-
-    fun setAgentMsg(i: Int, text: String) {
-        if (i in messages.indices) messages[i] = ChatMsg("agent", text)
-        trackFiles(text)
     }
 
     // Stop the running turn: cancel the poll loop and tell the server to abort the agent (#1).
@@ -406,11 +493,18 @@ fun ChatScreen(onBack: () -> Unit) {
         turnJob = null
         busy = false
         stuck = false
+        retryNote = null
         // If nothing streamed in yet, the live placeholder "…" would linger — label it instead.
         // Partial text that did arrive is kept as-is.
         val i = messages.indexOfLast { it.role == "agent" }
         if (i >= 0 && messages[i].text == "…") messages[i] = ChatMsg("agent", s.turnStopped)
-        if (sid != null && cl != null) scope.launch { runCatching { cl.abortTurn(sid, currentDir) } }
+        // Detached scope: "Stop" in the leave dialog navigates away at once, which cancels `scope`.
+        val dir = currentDir
+        if (sid != null && cl != null) {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching { cl.abortTurn(sid, dir) }
+            }
+        }
     }
 
     // Delete a session and its history; switch away if it was the open one (#2).
@@ -465,32 +559,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 busy = false; turnJob = null
                 return@launch
             }
-            var lastText = ""
-            var stable = 0
-            var pinned = false
-            var lastChange = System.currentTimeMillis()
-            val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
-            while (System.currentTimeMillis() < deadline) {
-                kotlinx.coroutines.delay(2000)
-                val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
-                if (turn.hasAssistant && turn.text.isNotEmpty()) {
-                    setAgentMsg(agentIdx, turn.text)
-                    // Pin the question to the top ONCE the answer exists, so the reply reads
-                    // top-down (can't scroll there before there's content below it — request).
-                    if (!pinned) { pinned = true; runCatching { listState.animateScrollToItem(questionIdx) } }
-                    if (turn.text != lastText) { lastChange = System.currentTimeMillis(); stuck = false }
-                    stable = if (turn.text == lastText) stable + 1 else 0
-                    lastText = turn.text
-                }
-                // No new output for ~2 min and not finished → flag "stuck" so the user can Stop (#8).
-                if (!turn.done && System.currentTimeMillis() - lastChange > 120_000) stuck = true
-                if (turn.done || (turn.hasAssistant && stable >= 4)) break
-            }
-            stuck = false
-            if (lastText.isBlank()) setAgentMsg(agentIdx, s.noReplyHint)
-            pinQuestionIdx = questionIdx // effect pins it once busy clears + layout settles
-            busy = false
-            turnJob = null
+            pollTurn(cl, sid, agentIdx, questionIdx)
             // Request 7 fallback: opencode's own LLM auto-titling never fires on some providers
             // (free Zen), so placeholder-titled sessions get named after their first prompt.
             val title = sessions.firstOrNull { it.id == sid }?.title.orEmpty()
@@ -522,18 +591,22 @@ fun ChatScreen(onBack: () -> Unit) {
                 pendingNew -> cl.createSession(null, "/projects").also { sessions.add(0, it) }
                 else -> sessionId?.let { id -> list.firstOrNull { it.id == id } }
                     ?: list.firstOrNull()
-                    ?: cl.createSession(null).also { sessions.add(it) }
+                    ?: cl.createSession(null, "/projects").also { sessions.add(it) }
             }
             pendingNew = false
             sessionId = sess.id
             currentDir = ensureDir(sess.directory)
             messages.clear(); touchedFiles.clear()
             cl.getMessages(sess.id).forEach { m ->
-                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", m.text))
+                // A question followed by another question lost its reply (e.g. stopped mid-retry,
+                // which leaves no assistant message) — say so instead of a silent gap.
+                if (m.role == "user" && messages.lastOrNull()?.role == "you") messages.add(noReplyMsg())
+                messages.add(ChatMsg(if (m.role == "user") "you" else "agent", historyText(m)))
                 if (m.role != "user") trackFiles(m.text)
             }
             refreshModels() // capability-annotated catalog + removed-model fallback
             refreshCommands() // slash-command list for the + panel
+            if (pending == null) resumeIfRunning(cl, sess.id)
             pending?.let { queued -> pending = null; sendText(queued) }
             s.statusReady
         } catch (t: Throwable) {
@@ -547,7 +620,7 @@ fun ChatScreen(onBack: () -> Unit) {
             // Collapses on scroll down, reappears on scroll up (browser-like) — request 2.4.
             TopAppBar(
                 title = { Text("${s.chatPrefix} — $status", style = MaterialTheme.typography.titleMedium) },
-                navigationIcon = { TextButton(onClick = onBack) { Text("←") } },
+                navigationIcon = { TextButton(onClick = { if (busy) confirmLeave = true else onBack() }) { Text("←") } },
                 actions = {
                     TextButton(onClick = { sessionMenuOpen = true; refreshSessions() }) { Text(s.sessionsMenu) }
                     DropdownMenu(expanded = sessionMenuOpen, onDismissRequest = { sessionMenuOpen = false }) {
@@ -618,11 +691,12 @@ fun ChatScreen(onBack: () -> Unit) {
                         scope.launch {
                             runCatching { cl.runCommand(sid, cmd.name, "", currentDir) }
                                 .onFailure { setAgentMsg(agentIdx, "⚠️ ${it.message}") }
-                            var last = ""; var stable = 0
+                            var last = ""; var stable = 0; var err: OpencodeClient.TurnError? = null
                             val deadline = System.currentTimeMillis() + 30 * 60 * 1000L
                             while (System.currentTimeMillis() < deadline) {
                                 kotlinx.coroutines.delay(2000)
                                 val turn = runCatching { cl.latestTurn(sid) }.getOrNull() ?: continue
+                                err = turn.error
                                 if (turn.hasAssistant && turn.text.isNotEmpty()) {
                                     setAgentMsg(agentIdx, turn.text)
                                     stable = if (turn.text == last) stable + 1 else 0
@@ -630,6 +704,7 @@ fun ChatScreen(onBack: () -> Unit) {
                                 }
                                 if (turn.done || (turn.hasAssistant && stable >= 4)) break
                             }
+                            if (last.isEmpty()) err?.let { setAgentMsg(agentIdx, errorText(it)) }
                             pinQuestionIdx = questionIdx
                             busy = false
                             refreshSessions()
@@ -670,9 +745,9 @@ fun ChatScreen(onBack: () -> Unit) {
                     CircularProgressIndicator(Modifier.width(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        if (stuck) s.stuckWarning else s.agentWorking,
+                        retryNote ?: if (stuck) s.stuckWarning else s.agentWorking,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (stuck) MaterialTheme.colorScheme.error else Color.Unspecified,
+                        color = if (stuck || retryNote != null) MaterialTheme.colorScheme.error else Color.Unspecified,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = { abortTurn() }) { Text(s.stopTurn) } // Stop the agent (#1)
@@ -680,6 +755,25 @@ fun ChatScreen(onBack: () -> Unit) {
             }
         }
         }
+    }
+
+    // Leaving mid-turn: the turn runs server-side and survives, so offer keep-or-stop explicitly.
+    BackHandler(enabled = busy) { confirmLeave = true }
+    if (confirmLeave) {
+        AlertDialog(
+            onDismissRequest = { confirmLeave = false },
+            title = { Text(s.leaveBusyTitle) },
+            text = { Text(s.leaveBusyText) },
+            confirmButton = {
+                TextButton(onClick = { confirmLeave = false; onBack() }) { Text(s.leaveKeepRunning) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { confirmLeave = false; abortTurn(); onBack() }) { Text(s.stopTurn) }
+                    TextButton(onClick = { confirmLeave = false }) { Text(s.cancel) }
+                }
+            },
+        )
     }
 
     // Attach-file picker (project root only — the guest can only read files under the bind).
@@ -953,6 +1047,7 @@ private fun ModelChip(
 ) {
     val s = LocalStrings.current
     var open by remember { mutableStateOf(false) }
+    val health by ModelHealth.state.collectAsState()
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(s.modelChipLabel, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(6.dp))
@@ -963,14 +1058,34 @@ private fun ModelChip(
             Text(model.ifBlank { s.defaultModel } + if (options.isNotEmpty()) " ▾" else "")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (health.isNotEmpty()) {
+                DropdownMenuItem(
+                    text = { Text(s.modelsRecheck) },
+                    onClick = { ModelHealth.recheck() }, // menu stays open to watch results arrive
+                )
+            }
             options.forEach { m ->
+                val h = health[m.id]
                 DropdownMenuItem(
                     text = {
                         Column {
-                            Text(m.id)
+                            val mark = when (h) {
+                                ModelHealth.Status.Ok -> "✅ "
+                                is ModelHealth.Status.Failed -> "❌ "
+                                ModelHealth.Status.Checking -> "⏳ "
+                                null -> ""
+                            }
+                            Text(mark + m.id)
                             val caps = m.capsLine()
                             if (caps.isNotBlank()) {
                                 Text(caps, style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (h is ModelHealth.Status.Failed) {
+                                Text(
+                                    h.reason,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
                             }
                         }
                     },

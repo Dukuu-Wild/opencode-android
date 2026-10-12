@@ -20,22 +20,32 @@ class RootfsInstaller(private val context: Context) {
     private val versionMarker: File get() = File(rootfsDir, ".installed-version")
 
     /** Bump when assets/rootfs.tar.gz changes; forces re-extraction on app update. */
-    private val bundledVersion = "1" // opencode 1.17.17 + alpine + git + libstdc++/libgcc
+    private val bundledVersion = "2" // opencode 1.19.0 + alpine + git + libstdc++/libgcc
+
+    /** Guest home: auth.json, opencode config, session DB, caches. Never overwritten by an upgrade. */
+    private val userDataPrefix = "root/"
 
     val isInstalled: Boolean
         get() = versionMarker.takeIf { it.exists() }?.readText()?.trim() == bundledVersion
 
+    /**
+     * Fresh install: wipe + extract. Upgrade (an older marker exists): extract over the existing
+     * tree so system files (incl. the opencode binary) are replaced, while the user's data under
+     * /root survives — the Zen free tier rejects outdated opencode builds, so binary bumps must
+     * not cost the user their key, settings and sessions.
+     */
     suspend fun installIfNeeded(onProgress: (entries: Int) -> Unit = {}) {
         if (isInstalled) return
         withContext(Dispatchers.IO) {
-            rootfsDir.deleteRecursively()
+            val upgrade = versionMarker.exists()
+            if (!upgrade) rootfsDir.deleteRecursively()
             rootfsDir.mkdirs()
             var count = 0
             context.assets.open("rootfs.tgz").buffered().let(::GZIPInputStream).let { gz ->
                 TarArchiveInputStream(gz).use { tar ->
                     var entry: TarArchiveEntry? = tar.nextEntry
                     while (entry != null) {
-                        extractEntry(tar, entry)
+                        extractEntry(tar, entry, upgrade)
                         if (++count % 100 == 0) onProgress(count)
                         entry = tar.nextEntry
                     }
@@ -46,10 +56,11 @@ class RootfsInstaller(private val context: Context) {
         }
     }
 
-    private fun extractEntry(tar: TarArchiveInputStream, entry: TarArchiveEntry) {
+    private fun extractEntry(tar: TarArchiveInputStream, entry: TarArchiveEntry, upgrade: Boolean) {
         val target = File(rootfsDir, entry.name)
         // path traversal guard
         if (!target.canonicalPath.startsWith(rootfsDir.canonicalPath)) return
+        if (upgrade && entry.name.removePrefix("./").startsWith(userDataPrefix) && target.exists()) return
         when {
             entry.isDirectory -> target.mkdirs()
             entry.isSymbolicLink -> {
@@ -59,13 +70,18 @@ class RootfsInstaller(private val context: Context) {
             }
             entry.isLink -> {
                 target.parentFile?.mkdirs()
+                target.delete()
                 val existing = File(rootfsDir, entry.linkName)
                 runCatching { Os.link(existing.absolutePath, target.absolutePath) }
             }
             else -> {
                 target.parentFile?.mkdirs()
-                target.outputStream().use { tar.copyTo(it) }
-                runCatching { Os.chmod(target.absolutePath, entry.mode) }
+                // write-then-rename: an upgrade never truncates a file another process has mapped
+                val tmp = File(target.parentFile, ".${target.name}.part")
+                tmp.outputStream().use { tar.copyTo(it) }
+                runCatching { Os.chmod(tmp.absolutePath, entry.mode) }
+                runCatching { Os.rename(tmp.absolutePath, target.absolutePath) }
+                    .onFailure { tmp.delete() }
             }
         }
     }

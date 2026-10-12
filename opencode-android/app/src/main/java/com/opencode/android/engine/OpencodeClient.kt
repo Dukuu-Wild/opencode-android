@@ -38,7 +38,18 @@ class OpencodeClient(
         .build()
 
     data class Session(val id: String, val title: String, val directory: String? = null)
-    data class Msg(val role: String, val text: String)
+    /** [error] is set for an assistant turn the server ended with an error (see [TurnError]). */
+    data class Msg(val role: String, val text: String, val error: TurnError? = null)
+
+    /**
+     * Why the server ended a turn: info.error of the assistant message, e.g.
+     * {"name":"APIError","data":{"message":"Upstream request failed: Endpoint is unavailable."}}.
+     * [aborted] = the user pressed Stop (MessageAbortedError), not a model failure.
+     */
+    data class TurnError(val message: String, val aborted: Boolean)
+
+    /** The server is auto-retrying a failing model call (GET /session/status type "retry"). */
+    data class Retry(val attempt: Int, val message: String)
 
     /** One model's capabilities, as reported by the server's models.dev-backed catalog. */
     data class ModelInfo(
@@ -112,12 +123,15 @@ class OpencodeClient(
         }
 
     suspend fun listSessions(): List<Session> = withContext(Dispatchers.IO) {
-        val arr = JSONArray(get("/session"))
+        // The server's cwd is an empty internal dir (ProotRuntime.GUEST_CWD), so name the project
+        // root explicitly instead of relying on the cwd default.
+        val arr = JSONArray(get("/session" + dirQuery(PROJECTS_DIR)))
         buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                add(Session(o.getString("id"), o.optString("title", "(untitled)"),
-                    o.optString("directory").ifBlank { null }))
+                val title = o.optString("title", "(untitled)")
+                if (title.startsWith(PROBE_TITLE_PREFIX)) continue // ModelHealth's throwaway sessions
+                add(Session(o.getString("id"), title, o.optString("directory").ifBlank { null }))
             }
         }
     }
@@ -128,7 +142,8 @@ class OpencodeClient(
         buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                val role = o.optJSONObject("info")?.optString("role") ?: continue
+                val info = o.optJSONObject("info") ?: continue
+                val role = info.optString("role")
                 val parts = o.optJSONArray("parts") ?: JSONArray()
                 val text = buildString {
                     for (j in 0 until parts.length()) {
@@ -136,7 +151,9 @@ class OpencodeClient(
                         if (p.optString("type") == "text") append(p.optString("text"))
                     }
                 }.trim()
-                if (text.isNotEmpty()) add(Msg(role, text))
+                // Failed turns have no text — keep them so reopening a session still shows why.
+                val error = turnError(info)
+                if (text.isNotEmpty() || error != null) add(Msg(role, text, error))
             }
         }
     }
@@ -147,7 +164,7 @@ class OpencodeClient(
      * (Zen rotates its free list — callers should re-query when showing a picker).
      */
     suspend fun listModels(providerId: String): ProviderModels = withContext(Dispatchers.IO) {
-        val root = JSONObject(get("/config/providers"))
+        val root = JSONObject(get("/config/providers" + dirQuery(PROJECTS_DIR)))
         val provs = root.optJSONArray("providers") ?: JSONArray()
         val list = mutableListOf<ModelInfo>()
         for (i in 0 until provs.length()) {
@@ -211,6 +228,9 @@ class OpencodeClient(
         }
     }
 
+    /** Guest path of the bound project root (proot -b hostWorkdir:/projects). */
+    val PROJECTS_DIR = "/projects"
+
     private fun dirQuery(directory: String?): String =
         if (directory.isNullOrBlank()) "" else "?directory=" + java.net.URLEncoder.encode(directory, "UTF-8")
 
@@ -250,7 +270,12 @@ class OpencodeClient(
     }
 
     /** A running/finished assistant turn: latest text so far, whether it has completed. */
-    data class Turn(val text: String, val done: Boolean, val hasAssistant: Boolean)
+    data class Turn(
+        val text: String,
+        val done: Boolean,
+        val hasAssistant: Boolean,
+        val error: TurnError? = null,
+    )
 
     /** A file attached to a prompt. guestPath is the in-guest path, e.g. /projects/sub/a.md. */
     data class Attachment(val guestPath: String, val filename: String, val mime: String)
@@ -298,7 +323,7 @@ class OpencodeClient(
 
     /** All available slash commands (built-in + user), from GET /command. */
     suspend fun listCommands(): List<Command> = withContext(Dispatchers.IO) {
-        val arr = JSONArray(get("/command"))
+        val arr = JSONArray(get("/command" + dirQuery(PROJECTS_DIR)))
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             Command(o.getString("name"), o.optString("description"))
@@ -346,7 +371,27 @@ class OpencodeClient(
                 if (p.optString("type") == "text") append(p.optString("text"))
             }
         }.trim()
-        Turn(text, done, true)
+        Turn(text, done, true, turnError(info))
+    }
+
+    /** True while the session has a turn in flight (busy or retrying) — e.g. after the user left the chat. */
+    suspend fun isBusy(sessionId: String, directory: String? = null): Boolean = withContext(Dispatchers.IO) {
+        val type = JSONObject(get("/session/status" + dirQuery(directory))).optJSONObject(sessionId)?.optString("type")
+        type == "busy" || type == "retry"
+    }
+
+    /** Non-null while the server is backing off and retrying this session's model call. */
+    suspend fun retryStatus(sessionId: String, directory: String? = null): Retry? = withContext(Dispatchers.IO) {
+        val st = JSONObject(get("/session/status" + dirQuery(directory))).optJSONObject(sessionId)
+        if (st?.optString("type") != "retry") return@withContext null
+        Retry(st.optInt("attempt", 1), st.optString("message").ifBlank { "?" })
+    }
+
+    private fun turnError(info: JSONObject): TurnError? {
+        val e = info.optJSONObject("error") ?: return null
+        val name = e.optString("name")
+        val message = e.optJSONObject("data")?.optString("message")?.ifBlank { null } ?: name.ifBlank { "unknown error" }
+        return TurnError(message, aborted = name == "MessageAbortedError")
     }
 
     private fun get(path: String): String {
@@ -371,5 +416,6 @@ class OpencodeClient(
 
     companion object {
         private const val TAG = "OpencodeClient"
+        const val PROBE_TITLE_PREFIX = "model check: "
     }
 }

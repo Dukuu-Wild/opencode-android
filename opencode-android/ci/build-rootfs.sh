@@ -9,7 +9,7 @@
 #   adb pull /sdcard/Download/alpine-oc.tar.gz  → strip the proot-distro prefix if present.
 set -euo pipefail
 
-OC_VERSION="${OC_VERSION:-1.17.17}"
+OC_VERSION="${OC_VERSION:-1.19.0}"
 ALPINE_VERSION="${ALPINE_VERSION:-3.21}"
 OUT="$(dirname "$0")/../app/src/main/assets/rootfs.tar.gz"
 WORK="$(mktemp -d)"
